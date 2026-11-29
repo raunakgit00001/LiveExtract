@@ -44,7 +44,7 @@ class RangeReader:
         timeout: float = 20.0,
         opener: Optional[urllib.request.OpenerDirector] = None,
         custom_headers: Optional[Dict[str, str]] = None,
-        socket_rcvbuf: int = 2097152,  # 2 MB socket receive buffer for high bandwidth-delay product
+        socket_rcvbuf: int = 0,  # 0 = let Windows kernel TCP Window Auto-Tuning handle dynamic scaling!
     ):
         self.source = source
         self.max_retries = max_retries
