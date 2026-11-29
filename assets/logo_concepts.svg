@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="100%" height="100%">
+  <defs>
+    <!-- Background Gradient -->
+    <radialGradient id="bgGrad" cx="50%" cy="40%" r="60%" fx="50%" fy="30%">
+      <stop offset="0%" stop-color="#1E232F" />
+      <stop offset="100%" stop-color="#0E1015" />
+    </radialGradient>
+
+    <!-- Outer Squircle Rim Gradient -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.8" />
+      <stop offset="40%" stop-color="#1E293B" stop-opacity="0.3" />
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.8" />
+    </linearGradient>
+
+    <!-- Kinetic Stream Rail 1 (Left to Bottom) -->
+    <linearGradient id="streamGrad1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00F0FF" />
+      <stop offset="60%" stop-color="#0284C7" />
+      <stop offset="100%" stop-color="#0369A1" />
+    </linearGradient>
+
+    <!-- Kinetic Stream Rail 2 (Top to Right) -->
+    <linearGradient id="streamGrad2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="50%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+
+    <!-- Cryptographic Verification Pip Glow -->
+    <radialGradient id="pipGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="45%" stop-color="#059669" stop-opacity="0.9" />
+      <stop offset="85%" stop-color="#047857" stop-opacity="0.4" />
+      <stop offset="100%" stop-color="#064E3B" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Core Pip Light -->
+    <radialGradient id="pipCore" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#A7F3D0" />
+      <stop offset="40%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </radialGradient>
+
+    <!-- Rail Drop Shadows -->
+    <filter id="shadowGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="16" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+
+    <filter id="pipPulse" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="10" result="blur1" />
+      <feGaussianBlur in="SourceGraphic" stdDeviation="25" result="blur2" />
+      <feMerge>
+        <feMergeNode in="blur2" />
+        <feMergeNode in="blur1" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- 1. Background Shell Squircle -->
+  <!-- Outer border with slight metallic stroke -->
+  <rect x="64" y="64" width="896" height="896" rx="224" ry="224" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="6" />
+
+  <!-- Inner subtle ambient rim -->
+  <rect x="76" y="76" width="872" height="872" rx="212" ry="212" fill="none" stroke="#FFFFFF" stroke-opacity="0.04" stroke-width="2" />
+
+  <!-- 2. Architectural Grid Marks (Precision Engineering cues) -->
+  <g opacity="0.08" stroke="#38BDF8" stroke-width="2">
+    <!-- Concentric Target Radii -->
+    <circle cx="512" cy="512" r="320" fill="none" stroke-dasharray="16 12" />
+    <circle cx="512" cy="512" r="420" fill="none" stroke-dasharray="8 8" />
+    <!-- Fine Crosshairs -->
+    <line x1="512" y1="140" x2="512" y2="200" />
+    <line x1="512" y1="824" x2="512" y2="884" />
+    <line x1="140" y1="512" x2="200" y2="512" />
+    <line x1="824" y1="512" x2="884" y2="512" />
+  </g>
+
+  <!-- 3. Kinetic Streaming Monogram: L · E Motif -->
+  <!-- 
+       Structural Concept:
+       - The 'L' glyph forms the solid baseline and vertical transport channel (Network Range Socket).
+       - The 'E' glyph sweeps dynamically forward across 3 parallel packet bars.
+       - The two glyphs seamlessly interconnect through high-speed curved bezier arcs.
+  -->
+  <g filter="url(#shadowGlow)">
+    <!-- Primary L Stem: Downward streaming packet lane -->
+    <path d="M 288 260
+             C 288 238, 306 220, 328 220
+             L 372 220
+             C 394 220, 412 238, 412 260
+             L 412 660
+             C 412 682, 430 700, 452 700
+             L 736 700
+             C 758 700, 776 718, 776 740
+             L 776 764
+             C 776 786, 758 804, 736 804
+             L 368 804
+             C 324 804, 288 768, 288 724
+             Z"
+          fill="url(#streamGrad1)" />
+
+    <!-- Secondary E Upper & Middle Rails (Pipelined Streams) -->
+    <!-- Top Rail of 'E' -->
+    <path d="M 440 260
+             C 440 238, 458 220, 480 220
+             L 736 220
+             C 758 220, 776 238, 776 260
+             L 776 284
+             C 776 306, 758 324, 736 324
+             L 480 324
+             C 458 324, 440 306, 440 284
+             Z"
+          fill="url(#streamGrad2)" />
+
+    <!-- Center Accelerator Rail of 'E' -->
+    <path d="M 470 470
+             C 470 448, 488 430, 510 430
+             L 666 430
+             C 688 430, 706 448, 706 470
+             L 706 494
+             C 706 516, 688 534, 666 534
+             L 510 534
+             C 488 534, 470 516, 470 494
+             Z"
+          fill="url(#streamGrad2)" opacity="0.95" />
+  </g>
+
+  <!-- 4. Subtle Specular Highlight across the Monogram Stem -->
+  <path d="M 296 260
+           C 296 244, 310 230, 328 230
+           L 350 230
+           C 336 240, 328 256, 328 274
+           L 328 720
+           C 328 738, 334 754, 344 768
+           L 320 768
+           C 304 752, 296 734, 296 716
+           Z"
+        fill="#FFFFFF" opacity="0.25" />
+
+  <!-- 5. Dynamic Streaming Directional Dots (Packets in flight) -->
+  <circle cx="580" cy="377" r="14" fill="#38BDF8" opacity="0.8" />
+  <circle cx="636" cy="377" r="9"  fill="#00F0FF" opacity="0.6" />
+  <circle cx="680" cy="377" r="5"  fill="#FFFFFF" opacity="0.4" />
+
+  <!-- 6. Cryptographic Integrity Pip (Emerald Green Zero-Corruption Indicator) -->
+  <!-- Outer Glow Aura -->
+  <circle cx="756" cy="482" r="76" fill="url(#pipGlow)" />
+  
+  <!-- Outer Radiant Corona Ring -->
+  <circle cx="756" cy="482" r="38" fill="none" stroke="#34D399" stroke-width="3" stroke-opacity="0.6" stroke-dasharray="6 4" filter="url(#pipPulse)" />
+
+  <!-- Solid Pip Core with High-Energy Sheen -->
+  <circle cx="756" cy="482" r="26" fill="url(#pipCore)" filter="url(#pipPulse)" />
+  <circle cx="748" cy="474" r="8" fill="#FFFFFF" opacity="0.75" />
+
+  <!-- Cryptographic Checkmark inside Emerald Pip -->
+  <path d="M 746 483 L 753 490 L 767 476"
+        fill="none"
+        stroke="#064E3B"
+        stroke-width="4.5"
+        stroke-linecap="round"
+        stroke-linejoin="round" />
+</svg>
