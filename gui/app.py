@@ -1199,8 +1199,34 @@ class LiveExtractApp:
                     self.progress.set_progress(self.progress._percent, color=C_DANGER)
                     self.lbl_status.configure(text="Failed", fg=C_DANGER)
                     self._set_action_state("idle")
-                    self._log(f"Error: {ex}")
-                    messagebox.showerror("Extraction Error", str(ex))
+                    err_msg = str(ex)
+                    if "410" in err_msg or "Gone" in err_msg:
+                        user_friendly = (
+                            "Download failed: The remote download link has expired (HTTP 410 Gone).\n\n"
+                            "Most file hosting providers use signed temporary links that expire after a few hours.\n\n"
+                            "To resume: Generate a fresh download link from the website, paste it in the box above, and click Download & Extract. LiveExtract will resume right from where it stopped without restarting."
+                        )
+                    elif "403" in err_msg or "Forbidden" in err_msg:
+                        user_friendly = (
+                            "Download failed: Access forbidden (HTTP 403 Forbidden).\n\n"
+                            "The download link session token has expired or requires a new browser session.\n\n"
+                            "To resume: Copy a fresh download link, paste it in the box above, and click Download & Extract."
+                        )
+                    elif "404" in err_msg or "Not Found" in err_msg:
+                        user_friendly = (
+                            "Download failed: File not found (HTTP 404 Not Found).\n\n"
+                            "The file may have been moved or removed from the host."
+                        )
+                    elif "11001" in err_msg or "getaddrinfo" in err_msg:
+                        user_friendly = (
+                            "Download failed: Could not connect to host (No internet or DNS failure).\n\n"
+                            "Please check your network connection."
+                        )
+                    else:
+                        user_friendly = f"Extraction Error: {err_msg}"
+
+                    self._log(f"Error: {user_friendly.splitlines()[0]}")
+                    messagebox.showerror("Download / Extraction Error", user_friendly)
 
                 self.root.after(0, _fail)
 
@@ -1213,15 +1239,41 @@ class LiveExtractApp:
             self._on_repair_folder()
             return
 
-        self.lbl_status.configure(text="Verifying files...", fg=C_MUTED)
-        self._log("Running CRC-32 integrity check...")
+        self.lbl_status.configure(text="Verifying file integrity (CRC-32)...", fg=C_MUTED)
+        self.progress.set_progress(0.0, color=C_ACCENT)
+        self.lbl_speed.configure(text="")
+        self._log(f"Deep verifying files in {Path(dest).name}...")
 
         def _bg_verify():
-            report = verify_destination(Path(dest), archive_source=self._get_url() or None)
+            last_ui = [0.0]
+
+            def _on_prog(info, *extra):
+                now = time.time()
+                if now - last_ui[0] < 0.08:
+                    return
+                last_ui[0] = now
+                if hasattr(info, "percent"):
+                    p = info
+                    def _update():
+                        self.progress.set_progress(p.percent, color=C_ACCENT)
+                        fname = Path(p.current_file).name if p.current_file else "Scanning"
+                        self.lbl_status.configure(text=f"Verifying {p.percent:.1f}% · {fname[:24]}", fg=C_TEXT)
+                        speed_mb = p.bytes_per_second / (1024 * 1024)
+                        scanned_str = format_bytes(p.bytes_scanned).strip()
+                        total_str = format_bytes(p.total_bytes).strip()
+                        self.lbl_speed.configure(text=f"{speed_mb:.1f} MB/s · {scanned_str} / {total_str}")
+                    self.root.after(0, _update)
+
+            report = verify_destination(
+                Path(dest),
+                archive_source=self._get_url() or None,
+                progress_cb=_on_prog,
+            )
 
             def _show():
                 if report.total_expected == 0:
                     self.lbl_status.configure(text="No manifest found", fg=C_WARN)
+                    self.progress.set_progress(0.0, color=C_WARN)
                     if messagebox.askyesno(
                         "No Manifest Found",
                         "This folder does not contain a LiveExtract manifest (.extract_state.json).\n\n"
@@ -1231,13 +1283,16 @@ class LiveExtractApp:
                     return
 
                 if report.is_valid:
+                    self.progress.set_progress(100.0, color=C_SUCCESS)
                     self.lbl_status.configure(text=f"Verified  ·  {report.total_expected} files intact", fg=C_SUCCESS)
+                    self.lbl_speed.configure(text=f"{format_bytes(report.total_verified_bytes).strip()}  ·  100% Valid")
                     self._log(f"Verification passed ({report.total_expected} files intact).")
                     messagebox.showinfo(
                         "Verified",
-                        f"All {report.total_expected} files are intact ({format_bytes(report.total_verified_bytes).strip()}).",
+                        f"All {report.total_expected} files in '{Path(dest).name}' are 100% intact and valid ({format_bytes(report.total_verified_bytes).strip()}).",
                     )
                 else:
+                    self.progress.set_progress(self.progress._percent, color=C_DANGER)
                     self.lbl_status.configure(
                         text=f"Missing: {len(report.missing_files)}, Corrupted: {len(report.corrupted_files)}",
                         fg=C_DANGER,
@@ -1309,7 +1364,17 @@ class LiveExtractApp:
                 if not is_match:
                     self.lbl_status.configure(text="Link does not match folder", fg=C_DANGER)
                     self.btn_primary.set_enabled(True)
-                    if match_res.matched_names == 0 and match_res.total_folder_files > 0:
+                    if match_res.total_archive_files == 0:
+                        self._log(f"Archive inspection failed: {match_res.message}")
+                        messagebox.showerror(
+                            "Archive Link Error",
+                            f"Could not read the archive manifest from the link or file!\n\n"
+                            f"Details: {match_res.message}\n\n"
+                            f"If this is a temporary download link (e.g. from a file host), it may have expired (HTTP 410/403).\n"
+                            f"Please generate a fresh download link or select a local archive file.",
+                        )
+                        return
+                    elif match_res.matched_names == 0 and match_res.total_folder_files > 0:
                         self._log(f"Link mismatch: 0 of {match_res.total_folder_files} files matched.")
                         messagebox.showerror(
                             "Link Mismatch",
