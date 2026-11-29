@@ -147,22 +147,23 @@ class SmoothProgressBar(tk.Canvas):
         super().__init__(parent, height=height, bg=C_BG, highlightthickness=0, bd=0)
         self._percent = 0.0
         self._bar_color = C_ACCENT
+        self._track_id = self.create_rectangle(0, 0, 1, height, fill=C_TRACK, outline="")
+        self._fill_id = self.create_rectangle(0, 0, 0, height, fill=self._bar_color, outline="")
         self.bind("<Configure>", lambda _e: self._redraw())
 
     def set_progress(self, percent: float, color: Optional[str] = None) -> None:
         self._percent = max(0.0, min(100.0, percent))
         if color is not None:
             self._bar_color = color
+            self.itemconfig(self._fill_id, fill=color)
         self._redraw()
 
     def _redraw(self) -> None:
-        self.delete("all")
         w = max(1, self.winfo_width())
         h = max(1, self.winfo_height())
-        self.create_rectangle(0, 0, w, h, fill=C_TRACK, outline="")
+        self.coords(self._track_id, 0, 0, w, h)
         fill_w = int(w * (self._percent / 100.0))
-        if fill_w > 0:
-            self.create_rectangle(0, 0, fill_w, h, fill=self._bar_color, outline="")
+        self.coords(self._fill_id, 0, 0, fill_w, h)
 
 
 class RepairPromptDialog(tk.Toplevel):
@@ -1154,22 +1155,33 @@ class LiveExtractApp:
         )
 
         last_ui = [0.0]
+        smoothed_mb = [0.0]
 
         def progress_cb(p: StreamProgress):
             now = time.time()
-            if (now - last_ui[0]) < 0.1 and p.percent < 100.0:
+            if (now - last_ui[0]) < 0.08 and p.percent < 100.0:
                 return
+            dt = max(0.01, now - last_ui[0]) if last_ui[0] > 0 else 0.1
             last_ui[0] = now
+
+            inst_mb = (p.net_bytes_per_second or p.bytes_per_second) / (1024 * 1024)
+            if smoothed_mb[0] == 0.0:
+                smoothed_mb[0] = inst_mb
+            else:
+                alpha = min(1.0, dt / 0.4)  # 400ms smoothing filter
+                smoothed_mb[0] = (1.0 - alpha) * smoothed_mb[0] + alpha * inst_mb
+
+            disp_mb = smoothed_mb[0]
+            pct = p.percent
+            done_str = format_bytes(p.uncompressed_bytes_done).strip()
+            tot_str = format_bytes(p.total_uncompressed_bytes).strip()
 
             def _update():
                 if self.controller.is_paused:
                     return
-                self.progress.set_progress(p.percent, color=C_ACCENT)
-                self.lbl_status.configure(text=f"Extracting  {p.percent:.1f}%", fg=C_TEXT)
-                net_mb = (p.net_bytes_per_second or p.bytes_per_second) / (1024 * 1024)
-                done_str = format_bytes(p.uncompressed_bytes_done).strip()
-                tot_str = format_bytes(p.total_uncompressed_bytes).strip()
-                self.lbl_speed.configure(text=f"{net_mb:.2f} MB/s  ·  {done_str} / {tot_str}")
+                self.progress.set_progress(pct, color=C_ACCENT)
+                self.lbl_status.configure(text=f"Extracting  {pct:.1f}%", fg=C_TEXT)
+                self.lbl_speed.configure(text=f"{disp_mb:.2f} MB/s  ·  {done_str} / {tot_str}")
 
             self.root.after(0, _update)
 
