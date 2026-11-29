@@ -29,9 +29,13 @@
 - **0-Byte and Empty File Defense**: Properly ensures parent directories for empty files (such as Python `__init__.py` and marker files in complex software archives like Blender) without triggering `FileNotFoundError`.
 - **Differential Disk Space Checking**: When repairing or resuming, available space is checked strictly against the delta of missing/corrupted bytes rather than the full archive size.
 
-### 6. High-Throughput Speed Profiles
-- **⚡ Max Speed**: 8 parallel workers, 1 MB streaming chunks, 64 MB contiguous batch coalescing, 4 MB TCP window, and 96 MB RAM cache for gigabit line saturation.
-- **🌿 Optimized**: 4 workers, 256 KB chunks, 32 MB batches, 2 MB TCP window, and 32 MB RAM cache for balanced multitasking while gaming.
+### 6. High-Throughput Speed Profiles & Fluid Telemetry
+- **Windows TCP Window Auto-Tuning**: Eliminates rigid socket receive buffer constraints, enabling the Windows kernel TCP stack to auto-tune dynamic window scaling up to 16 MB for peak line saturation.
+- **Lock-Free Progress Dispatching**: Decouples UI callback execution from the internal progress mutex, removing thread stalls across parallel worker threads.
+- **Damped EMA Transfer Speed**: Exponential Moving Average (EMA) filtering stabilizes live throughput figures, eliminating erratic number jumping and delivering a silky smooth, jitter-free UI experience.
+- **Zero-Flicker Canvas Rendering**: Replaces canvas element recreation with zero-allocation coordinate transforms for tear-free 60 fps progress bar animation.
+- **⚡ Max Speed**: 8 parallel workers, 256 KB streaming chunks, balanced 32 MB contiguous batch coalescing, and 96 MB RAM cache for gigabit line saturation.
+- **🌿 Optimized**: 4 workers, 256 KB chunks, 16 MB batches, and 32 MB RAM cache for balanced multitasking while gaming.
 
 ---
 
@@ -48,7 +52,7 @@
 
 | Asset | Size | SHA-256 Checksum |
 | :--- | :--- | :--- |
-| `LiveExtract-Portable-Windows-x64.zip` | 12.35 MB | `5C2D943FCF2B339288D76AC070F15B551573D006D0E8853BD4F17025DA66A9BF` |
+| `LiveExtract-Portable-Windows-x64.zip` | 12.35 MB | `E92F2DBDDCB641E56AF381108572D9123C5C78986A1EADF48B1E605F8F2CF56B` |
 
 Verify integrity on Windows PowerShell:
 ```powershell
