@@ -199,7 +199,6 @@ class StreamClient:
             self.chunk_size = 1048576  # 1 MB
         else:
             self.chunk_size = chunk_size
-
         self.max_workers = max(1, max_workers)
         self.timeout = timeout
         self.verify_crc = verify_crc
@@ -213,9 +212,8 @@ class StreamClient:
         total_archive_size: int,
     ) -> List[Tuple[int, int, List[FileManifestEntry]]]:
         """
-        Coalesce adjacent ZIP entries into large continuous HTTP Range batches.
-        Eliminates hundreds of tiny HTTP requests and TLS handshakes for small game files.
-        Adapts batch size up to 64 MB in Max Speed mode to saturate fast networks.
+        Coalesce adjacent ZIP entries into continuous HTTP Range batches.
+        Keeps worker threads continuously saturated without head-of-line blocking.
         """
         if not entries:
             return []
@@ -223,18 +221,15 @@ class StreamClient:
         sorted_entries = sorted(entries, key=lambda e: e.local_header_offset)
         total_comp = sum(e.compressed_size for e in sorted_entries)
 
-        # Target batch size: adapt to speed mode and archive size
-        if self.speed_mode == "max":
-            max_batch = 64 * 1024 * 1024  # 64 MB
-            min_batch = 8 * 1024 * 1024   # 8 MB
-            max_gap_bytes = 128 * 1024    # 128 KB
-        else:
-            max_batch = 16 * 1024 * 1024  # 16 MB
-            min_batch = 2 * 1024 * 1024   # 2 MB
-            max_gap_bytes = 64 * 1024     # 64 KB
+        # Balanced batch sizing for high parallelism:
+        # Smaller batches ensure faster turnaround, high concurrency, and keep all workers active.
+        max_batch = 32 * 1024 * 1024   # 32 MB cap
+        min_batch = 2 * 1024 * 1024    # 2 MB floor
+        max_gap_bytes = 64 * 1024      # 64 KB gap
 
         if self.max_workers > 1 and total_comp > 0:
-            target_batch_bytes = max(min_batch, min(max_batch, total_comp // (self.max_workers * 2)))
+            # Target ~3 to 4 batches per worker for optimal pipeline saturation
+            target_batch_bytes = max(min_batch, min(max_batch, total_comp // (self.max_workers * 3)))
         else:
             target_batch_bytes = max_batch
 
@@ -370,16 +365,18 @@ class StreamClient:
         def _get_worker_reader() -> RangeReader:
             r = getattr(thread_local, "reader", None)
             if r is None:
-                rcvbuf = (4 * 1024 * 1024) if self.speed_mode == "max" else 1048576
-                r = RangeReader(stream_target, timeout=self.timeout, opener=self.opener, socket_rcvbuf=rcvbuf)
+                # socket_rcvbuf=0 enables Windows native TCP Window Auto-Tuning for maximum throughput
+                r = RangeReader(stream_target, timeout=self.timeout, opener=self.opener, socket_rcvbuf=0)
                 r._total_size = manifest.total_archive_size
                 thread_local.reader = r
                 with readers_lock:
                     all_readers.append(r)
             return r
 
-        def _record_and_emit(file_path: str, comp_delta: int, uncomp_delta: int) -> None:
-            nonlocal uncompressed_done, compressed_streamed, window_comp_sum, window_uncomp_sum
+        last_emit_global = 0.0
+
+        def _record_and_emit(file_path: str, comp_delta: int, uncomp_delta: int, force_emit: bool = False) -> Optional[StreamProgress]:
+            nonlocal uncompressed_done, compressed_streamed, window_comp_sum, window_uncomp_sum, last_emit_global
             now = time.time()
             compressed_streamed += comp_delta
             uncompressed_done += uncomp_delta
@@ -396,25 +393,26 @@ class StreamClient:
                 window_comp_sum -= old_c
                 window_uncomp_sum -= old_u
 
-            if progress_cb:
+            # Throttle UI callback to max ~10-12 Hz across all threads unless forced or complete
+            if progress_cb and (force_emit or (now - last_emit_global >= 0.09) or uncompressed_done >= manifest.total_uncompressed_size):
+                last_emit_global = now
                 elapsed = max(0.001, now - start_time)
-                win_span = max(0.15, (now - speed_window[0][0]) if speed_window else elapsed)
+                win_span = max(0.20, (now - speed_window[0][0]) if speed_window else elapsed)
                 net_bps = window_comp_sum / win_span if speed_window else (compressed_streamed / elapsed)
                 ext_bps = window_uncomp_sum / win_span if speed_window else (uncompressed_done / elapsed)
-                progress_cb(
-                    StreamProgress(
-                        current_file=file_path,
-                        file_index=processed_files,
-                        total_files=manifest.total_files,
-                        uncompressed_bytes_done=uncompressed_done,
-                        total_uncompressed_bytes=manifest.total_uncompressed_size,
-                        compressed_bytes_streamed=compressed_streamed,
-                        elapsed_seconds=elapsed,
-                        bytes_per_second=ext_bps,
-                        active_workers=self.max_workers,
-                        net_bytes_per_second=net_bps,
-                    )
+                return StreamProgress(
+                    current_file=file_path,
+                    file_index=processed_files,
+                    total_files=manifest.total_files,
+                    uncompressed_bytes_done=uncompressed_done,
+                    total_uncompressed_bytes=manifest.total_uncompressed_size,
+                    compressed_bytes_streamed=compressed_streamed,
+                    elapsed_seconds=elapsed,
+                    bytes_per_second=ext_bps,
+                    active_workers=self.max_workers,
+                    net_bytes_per_second=net_bps,
                 )
+            return None
 
         def _extract_batch(batch_spec: Tuple[int, int, List[FileManifestEntry]]) -> None:
             nonlocal processed_files
@@ -429,11 +427,14 @@ class StreamClient:
                     target_file = allocated_paths[entry.path]
                     target_file.parent.mkdir(parents=True, exist_ok=True)
                     target_file.touch(exist_ok=True)
+                    p_obj = None
                     with progress_lock:
                         processed_files += 1
                         if journal:
                             journal.mark_file_completed(entry.path, entry.crc32, 0)
-                        _record_and_emit(entry.path, 0, 0)
+                        p_obj = _record_and_emit(entry.path, 0, 0)
+                    if p_obj and progress_cb:
+                        progress_cb(p_obj)
                 return
 
             reader = _get_worker_reader()
@@ -457,11 +458,14 @@ class StreamClient:
                     if entry.compressed_size == 0 or entry.uncompressed_size == 0:
                         local_file.parent.mkdir(parents=True, exist_ok=True)
                         local_file.touch(exist_ok=True)
+                        p_obj = None
                         with progress_lock:
                             processed_files += 1
                             if journal:
                                 journal.mark_file_completed(entry.path, entry.crc32, 0)
-                            _record_and_emit(entry.path, 0, 0)
+                            p_obj = _record_and_emit(entry.path, 0, 0)
+                        if p_obj and progress_cb:
+                            progress_cb(p_obj)
                         continue
 
                     if journal:
@@ -483,15 +487,19 @@ class StreamClient:
 
                     try:
                         f_out = None
+                        buf_sz = min(max(8192, entry.uncompressed_size), 262144)
                         for attempt in range(3):
                             try:
-                                local_file.parent.mkdir(parents=True, exist_ok=True)
-                                f_out = open(local_file, "wb", buffering=min(self.chunk_size, 4 * 1024 * 1024))
+                                f_out = open(local_file, "wb", buffering=buf_sz)
                                 break
+                            except FileNotFoundError:
+                                local_file.parent.mkdir(parents=True, exist_ok=True)
+                                if attempt == 2:
+                                    raise
                             except OSError:
                                 if attempt == 2:
                                     raise
-                                time.sleep(0.02)
+                                time.sleep(0.01)
 
                         with f_out:
                             accumulated_payload = 0
@@ -514,9 +522,12 @@ class StreamClient:
 
                                 # Throttled progress update: batch emissions to eliminate lock contention across threads
                                 now_chunk = time.time()
-                                if accumulated_payload >= 1048576 or (now_chunk - last_emit_time) >= 0.08:
+                                if accumulated_payload >= 262144 or (now_chunk - last_emit_time) >= 0.10:
+                                    p_obj = None
                                     with progress_lock:
-                                        _record_and_emit(entry.path, accumulated_payload, accumulated_uncomp)
+                                        p_obj = _record_and_emit(entry.path, accumulated_payload, accumulated_uncomp)
+                                    if p_obj and progress_cb:
+                                        progress_cb(p_obj)
                                     accumulated_payload = 0
                                     accumulated_uncomp = 0
                                     last_emit_time = now_chunk
@@ -528,8 +539,11 @@ class StreamClient:
                                 accumulated_uncomp += len(final_bytes)
 
                             if accumulated_payload > 0 or accumulated_uncomp > 0:
+                                p_obj = None
                                 with progress_lock:
-                                    _record_and_emit(entry.path, accumulated_payload, accumulated_uncomp)
+                                    p_obj = _record_and_emit(entry.path, accumulated_payload, accumulated_uncomp)
+                                if p_obj and progress_cb:
+                                    progress_cb(p_obj)
                     except Exception as stream_err:
                         try:
                             if local_file.exists():
@@ -557,11 +571,14 @@ class StreamClient:
                                     journal.mark_file_failed(entry.path, err_msg)
                             raise IntegrityError(err_msg)
 
+                    p_obj = None
                     with progress_lock:
                         processed_files += 1
                         if journal:
                             journal.mark_file_completed(entry.path, entry.crc32 or crc_calc.hexdigest(), entry.uncompressed_size)
-                        _record_and_emit(entry.path, 0, 0)
+                        p_obj = _record_and_emit(entry.path, 0, 0)
+                    if p_obj and progress_cb:
+                        progress_cb(p_obj)
             finally:
                 cursor.close()
 
