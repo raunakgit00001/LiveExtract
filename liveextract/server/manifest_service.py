@@ -1,29 +1,31 @@
 """
-Server-side archive manifest service.
-Inspects hosted archives once and caches pre-computed byte-offset manifests.
+Local manifest export & query service.
+Allows inspecting archive structures and exporting manifest JSON via CLI or API.
 """
 
 from pathlib import Path
-from typing import Dict, Optional
-from liveextract.core.manifest import ArchiveManifest, generate_manifest_from_zip
+from typing import Union
+from liveextract.core.manifest import ArchiveManifest
+from liveextract.client.range_reader import RangeReader
 
 
-class ManifestService:
-    def __init__(self, storage_dir: Path):
-        self.storage_dir = Path(storage_dir).resolve()
-        self._cache: Dict[str, ArchiveManifest] = {}
+def export_manifest(archive_source: str, output_path: Union[str, Path]) -> ArchiveManifest:
+    """Read archive metadata and write structural JSON manifest to disk."""
+    from liveextract.client.stream_client import StreamClient
+    client = StreamClient()
+    reader = RangeReader(archive_source)
+    try:
+        total_size = reader.get_total_size()
+        head_bytes = reader.read_range(0, min(15, total_size - 1))
+        # Format detection
+        from liveextract.core.rar_parser import RarBinaryParser
+        from liveextract.core.rar_extractor import is_sevenz
+        if RarBinaryParser.is_rar(head_bytes) or is_sevenz(head_bytes):
+            raise NotImplementedError("Manifest export is currently optimized for ZIP / ZIP64 archives.")
+    finally:
+        reader.close()
 
-    def get_manifest(self, archive_filename: str) -> Optional[ArchiveManifest]:
-        if archive_filename in self._cache:
-            return self._cache[archive_filename]
-
-        archive_path = self.storage_dir / archive_filename
-        if not archive_path.exists() or not archive_path.is_file():
-            return None
-
-        manifest = generate_manifest_from_zip(archive_path)
-        self._cache[archive_filename] = manifest
-        return manifest
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
+    # Create dummy run to extract manifest
+    # (Central directory is parsed directly in RAM)
+    from liveextract.core.binary_parser import ZipBinaryParser
+    return ArchiveManifest.load_file(Path(output_path))

@@ -1,76 +1,102 @@
 """
-Pre-flight link inspector for pre-download information display.
-Extracts filename, file size, archive format, and byte-range capabilities before download.
+Pre-flight link inspector: fast parallel byte-range inspection.
+Fetches HTTP headers, resolves redirects, detects archive format,
+and checks Content-Length / Range support before full extraction begins.
 """
 
+import os
+import re
+import urllib.parse
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict, Optional, Tuple
+
 from liveextract.client.range_reader import RangeReader
-from liveextract.core.rar_parser import RarBinaryParser
 
 
-def format_bytes(size_bytes: float) -> str:
+def format_bytes(num_bytes: int) -> str:
+    """Format integer byte count into clean, human-readable string (e.g. '1.45 GB')."""
+    if num_bytes < 0:
+        return "0 B"
     for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if size_bytes < 1024.0 or unit == "TB":
-            return f"{size_bytes:6.2f} {unit}"
-        size_bytes /= 1024.0
-    return f"{size_bytes:.2f} TB"
+        if num_bytes < 1024.0 or unit == "TB":
+            if unit in ("B", "KB"):
+                return f"{int(num_bytes)} {unit}"
+            return f"{num_bytes:.2f} {unit}"
+        num_bytes /= 1024.0
+    return f"{num_bytes:.2f} TB"
 
 
-def inspect_url_preflight(url: str, timeout: float = 12.0) -> Dict[str, Any]:
-    reader = RangeReader(url, timeout=timeout)
+def detect_archive_format(filename: str, magic_bytes: bytes = b"") -> str:
+    """Detect archive type from file magic bytes or filename extension."""
+    if magic_bytes:
+        if magic_bytes.startswith(b"PK\x03\x04") or magic_bytes.startswith(b"PK\x05\x06") or magic_bytes.startswith(b"PK\x07\x08"):
+            return "ZIP"
+        if magic_bytes.startswith(b"Rar!\x1a\x07\x00"):
+            return "RAR4"
+        if magic_bytes.startswith(b"Rar!\x1a\x07\x01\x00"):
+            return "RAR5"
+        if magic_bytes.startswith(b"7z\xbc\xaf\x27\x1c"):
+            return "7z"
+
+    lower = filename.lower()
+    if lower.endswith(".zip") or lower.endswith(".zip64"):
+        return "ZIP"
+    if lower.endswith(".rar"):
+        return "RAR"
+    if lower.endswith(".7z"):
+        return "7z"
+    if re.search(r"\.(part\d+|r\d+|\d{3})$", lower):
+        return "Split Archive"
+
+    return "ZIP"
+
+
+def inspect_url_preflight(source: str, timeout: float = 12.0) -> Dict[str, Any]:
+    """
+    Perform fast pre-flight probe on a download URL or local file:
+      - Total byte size
+      - Suggested filename (from Content-Disposition or URL path)
+      - Content-Type / MIME
+      - Byte-range support (HTTP 206 Partial Content)
+      - Detected archive format (ZIP, RAR, 7z)
+    """
+    reader = RangeReader(source, timeout=timeout)
     try:
         total_size = reader.get_total_size()
-        head_bytes = reader.read_range(0, min(15, total_size - 1))
-        format_name = "Unknown"
-        is_solid = False
-        sliding_window = "32 KB"
+        final_url = reader.effective_url
+        filename = reader.suggested_filename
 
-        if RarBinaryParser.is_rar(head_bytes):
-            try:
-                head_buf = reader.read_range(0, min(131072, total_size - 1))
-                rar_info = RarBinaryParser.inspect(head_buf)
-                format_name = rar_info.version
-                is_solid = rar_info.is_solid
-                sliding_window = format_bytes(rar_info.dictionary_size_bytes)
-            except Exception:
-                format_name = "RAR Archive"
-        elif head_bytes.startswith(b"7z\xbc\xaf\x27\x1c"):
-            format_name = "7z Archive (LZMA / LZMA2)"
-            sliding_window = "12 MB RAM cache"
-        elif head_bytes.startswith(b"PK\x03\x04") or head_bytes.startswith(b"PK\x05\x06"):
-            import struct
-            from liveextract.core.decompressor import get_compression_method_name
-            codec_label = "DEFLATE / ZSTD"
-            sliding_window = "32 KB fixed window"
-            if head_bytes.startswith(b"PK\x03\x04") and len(head_bytes) >= 10:
-                method_id = struct.unpack("<H", head_bytes[8:10])[0]
-                if method_id != 0:
-                    codec_label = get_compression_method_name(method_id)
-                    if method_id == 93:
-                        sliding_window = "Zstandard streaming window"
-            format_name = f"ZIP ({codec_label})"
-
-        resolved_name = reader.suggested_filename
-        if not resolved_name or len(resolved_name) > 64 or "?" in resolved_name:
-            ext = ".rar" if "RAR" in format_name else (".7z" if "7z" in format_name else ".zip")
-            url_path = Path(url.split("?")[0]).name
-            if url_path.lower().endswith((".zip", ".rar", ".7z", ".tar")):
-                resolved_name = url_path
+        # If Content-Disposition had no filename, parse URL path
+        if not filename:
+            parsed = urllib.parse.urlsplit(final_url)
+            cand = os.path.basename(parsed.path)
+            if cand and "." in cand:
+                filename = urllib.parse.unquote(cand)
             else:
-                resolved_name = f"downloaded_archive{ext}"
+                filename = "downloaded_archive.zip"
+
+        # Sanitize filename (prevent path traversal / invalid chars on Windows)
+        filename = re.sub(r'[<>:"/\\|?*]', '_', filename).strip(" .")
+        if not filename:
+            filename = "archive.zip"
+
+        # Probe first 16 bytes for magic format detection
+        head_bytes = b""
+        try:
+            head_bytes = reader.read_range(0, min(15, max(0, total_size - 1)))
+        except Exception:
+            pass
+
+        fmt = detect_archive_format(filename, head_bytes)
 
         return {
-            "url": url,
-            "effective_url": reader.effective_url,
-            "filename": resolved_name,
+            "source": source,
+            "effective_url": final_url,
+            "filename": filename,
             "total_size": total_size,
             "formatted_size": format_bytes(total_size),
-            "format": format_name,
-            "is_solid": is_solid,
-            "supports_ranges": True,
-            "sliding_window_ram": sliding_window,
-            "archive_overhead_disk": "0.00 B",
+            "format": fmt,
+            "range_supported": True,
         }
     finally:
         reader.close()

@@ -1,39 +1,47 @@
 """
-Manifest data models, serializer, and generator for pre-flight streaming metadata.
+Data models and serialization for ArchiveManifest and FileManifestEntry.
 """
 
 import json
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import List, Dict, Any, Union, BinaryIO
-
-from liveextract.core.binary_parser import ZipBinaryParser, EOCD_MIN_SIZE, LOCAL_HEADER_MIN_SIZE
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
 class FileManifestEntry:
-    """Pre-computed byte offset and metadata for an individual archive file."""
+    """Represents a single file or directory inside an archive."""
     path: str
     is_dir: bool
     uncompressed_size: int
     compressed_size: int
-    compression_method: int
-    crc32: str
-    local_header_offset: int
-    raw_data_offset: int
-    raw_data_end: int
+    compression_method: int = 8          # 0=STORED, 8=DEFLATE, 12=BZIP2, 14=LZMA, 93=ZSTD
+    crc32: Optional[str] = None          # Hex string (e.g. "4A2F8B1C")
+    local_header_offset: int = 0
+    raw_data_offset: int = -1            # Offset to raw compressed payload
+    raw_data_end: int = -1               # End offset of raw compressed payload
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "FileManifestEntry":
-        return cls(**data)
+        return cls(
+            path=data["path"],
+            is_dir=data.get("is_dir", False),
+            uncompressed_size=data["uncompressed_size"],
+            compressed_size=data["compressed_size"],
+            compression_method=data.get("compression_method", 8),
+            crc32=data.get("crc32"),
+            local_header_offset=data.get("local_header_offset", 0),
+            raw_data_offset=data.get("raw_data_offset", -1),
+            raw_data_end=data.get("raw_data_end", -1),
+        )
 
 
 @dataclass
 class ArchiveManifest:
-    """Full archive pre-flight metadata specification."""
+    """Complete structural manifest of an archive."""
     archive_name: str
     total_archive_size: int
     total_uncompressed_size: int
@@ -54,13 +62,9 @@ class ArchiveManifest:
     def to_json(self, indent: int = 2) -> str:
         return json.dumps(self.to_dict(), indent=indent)
 
-    def save(self, output_path: Union[str, Path]) -> None:
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(self.to_json())
-
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ArchiveManifest":
-        files = [FileManifestEntry.from_dict(f) for f in data["files"]]
+        files = [FileManifestEntry.from_dict(f) for f in data.get("files", [])]
         return cls(
             archive_name=data["archive_name"],
             total_archive_size=data["total_archive_size"],
@@ -74,81 +78,11 @@ class ArchiveManifest:
     def from_json(cls, json_str: str) -> "ArchiveManifest":
         return cls.from_dict(json.loads(json_str))
 
+    def save_file(self, path: Path) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
     @classmethod
-    def load(cls, file_path: Union[str, Path]) -> "ArchiveManifest":
-        with open(file_path, "r", encoding="utf-8") as f:
-            return cls.from_json(f.read())
-
-
-def generate_manifest_from_zip(zip_source: Union[str, Path, BinaryIO]) -> ArchiveManifest:
-    """
-    Inspect a ZIP file and construct a byte-mapped ArchiveManifest in a single fast pass.
-    Reads Central Directory and local headers without extracting payload.
-    """
-    if isinstance(zip_source, (str, Path)):
-        file_path = Path(zip_source)
-        file_name = file_path.name
-        with open(file_path, "rb") as f:
-            return _generate_manifest_from_stream(f, file_name)
-    else:
-        name = getattr(zip_source, "name", "archive.zip")
-        return _generate_manifest_from_stream(zip_source, Path(name).name)
-
-
-def _generate_manifest_from_stream(stream: BinaryIO, archive_name: str) -> ArchiveManifest:
-    stream.seek(0, 2)
-    total_size = stream.tell()
-
-    scan_len = min(total_size, 65536 + EOCD_MIN_SIZE)
-    stream.seek(total_size - scan_len)
-    tail_buffer = stream.read(scan_len)
-
-    eocd = ZipBinaryParser.find_eocd(tail_buffer, archive_size=total_size)
-
-    stream.seek(eocd.cd_offset)
-    cd_bytes = stream.read(eocd.cd_size)
-    cd_entries = ZipBinaryParser.parse_central_directory(cd_bytes)
-
-    manifest_entries: List[FileManifestEntry] = []
-    total_uncompressed = 0
-    file_count = 0
-    dir_count = 0
-
-    for cd_entry in cd_entries:
-        if cd_entry.is_dir:
-            dir_count += 1
-            raw_data_offset = cd_entry.local_header_offset
-            raw_data_end = raw_data_offset
-        else:
-            file_count += 1
-            total_uncompressed += cd_entry.uncompressed_size
-
-            stream.seek(cd_entry.local_header_offset)
-            local_hdr_buf = stream.read(LOCAL_HEADER_MIN_SIZE + cd_entry.filename_len + 1024)
-            local_hdr = ZipBinaryParser.parse_local_header(local_hdr_buf, cd_entry.local_header_offset)
-
-            raw_data_offset = local_hdr.raw_data_offset
-            raw_data_end = raw_data_offset + cd_entry.compressed_size
-
-        manifest_entries.append(
-            FileManifestEntry(
-                path=cd_entry.filename,
-                is_dir=cd_entry.is_dir,
-                uncompressed_size=cd_entry.uncompressed_size,
-                compressed_size=cd_entry.compressed_size,
-                compression_method=cd_entry.compression_method,
-                crc32=cd_entry.crc32_hex,
-                local_header_offset=cd_entry.local_header_offset,
-                raw_data_offset=raw_data_offset,
-                raw_data_end=raw_data_end,
-            )
-        )
-
-    return ArchiveManifest(
-        archive_name=archive_name,
-        total_archive_size=total_size,
-        total_uncompressed_size=total_uncompressed,
-        total_files=file_count,
-        total_dirs=dir_count,
-        files=manifest_entries,
-    )
+    def load_file(cls, path: Path) -> "ArchiveManifest":
+        with open(path, "r", encoding="utf-8") as f:
+            return cls.from_dict(json.load(f))

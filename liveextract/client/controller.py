@@ -1,26 +1,40 @@
 """
-Thread-safe execution controller for pausing, resuming, and cancelling stream extraction.
+Stream extraction runtime controller.
+Supports thread-safe Pause, Resume, and Cancellation across parallel workers.
 """
 
 import threading
 import time
-from typing import Callable, List
+from enum import Enum
+from typing import Optional
+
+
+class StreamStatus(Enum):
+    IDLE = "idle"
+    STREAMING = "streaming"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
 
 
 class StreamController:
-    """Controls live streaming extraction with real-time pause, resume, and cancel."""
+    """
+    Thread-safe controller shared across StreamClient worker threads.
+    Allows desktop UI and CLI signals to pause, resume, or abort streaming instantly.
+    """
 
     def __init__(self):
+        self._lock = threading.Lock()
         self._pause_event = threading.Event()
-        self._pause_event.set()
+        self._pause_event.set()  # Unpaused initially
         self._cancel_event = threading.Event()
-        self._state_lock = threading.Lock()
-        self._status: str = "idle"
-        self._status_listeners: List[Callable[[str], None]] = []
+        self._status = StreamStatus.IDLE
+        self._error_message: Optional[str] = None
 
     @property
-    def status(self) -> str:
-        with self._state_lock:
+    def status(self) -> StreamStatus:
+        with self._lock:
             return self._status
 
     @property
@@ -31,62 +45,64 @@ class StreamController:
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
-    def set_status(self, new_status: str) -> None:
-        with self._state_lock:
-            self._status = new_status
-            listeners = list(self._status_listeners)
-        for cb in listeners:
-            try:
-                cb(new_status)
-            except Exception:
-                pass
-
-    def add_status_listener(self, cb: Callable[[str], None]) -> None:
-        with self._state_lock:
-            self._status_listeners.append(cb)
-
     def start(self) -> None:
-        self._cancel_event.clear()
-        self._pause_event.set()
-        self.set_status("running")
+        with self._lock:
+            self._status = StreamStatus.STREAMING
+            self._pause_event.set()
+            self._cancel_event.clear()
+            self._error_message = None
 
     def pause(self) -> None:
-        if self.is_cancelled:
-            return
-        self._pause_event.clear()
-        self.set_status("paused")
+        with self._lock:
+            if self._status == StreamStatus.STREAMING:
+                self._status = StreamStatus.PAUSED
+                self._pause_event.clear()
 
     def resume(self) -> None:
-        if self.is_cancelled:
-            return
-        self._pause_event.set()
-        self.set_status("running")
-
-    def toggle_pause(self) -> bool:
-        if self.is_paused:
-            self.resume()
-            return True
-        else:
-            self.pause()
-            return False
+        with self._lock:
+            if self._status == StreamStatus.PAUSED:
+                self._status = StreamStatus.STREAMING
+                self._pause_event.set()
 
     def cancel(self) -> None:
-        self._cancel_event.set()
-        self._pause_event.set()
-        self.set_status("cancelled")
+        with self._lock:
+            self._status = StreamStatus.CANCELLED
+            self._cancel_event.set()
+            self._pause_event.set()  # Unblock paused threads so they can exit cleanly
+
+    def fail(self, message: str) -> None:
+        with self._lock:
+            self._status = StreamStatus.FAILED
+            self._error_message = message
+            self._cancel_event.set()
+            self._pause_event.set()
+
+    def set_status(self, status: str) -> None:
+        with self._lock:
+            for s in StreamStatus:
+                if s.value == status:
+                    self._status = s
+                    break
 
     def reset(self) -> None:
-        self._cancel_event.clear()
-        self._pause_event.set()
-        self.set_status("idle")
+        with self._lock:
+            self._status = StreamStatus.IDLE
+            self._pause_event.set()
+            self._cancel_event.clear()
+            self._error_message = None
 
-    def check_and_wait(self, poll_interval: float = 0.1) -> bool:
+    def check_and_wait(self) -> bool:
+        """
+        Called by worker threads before processing each chunk or file.
+        Returns True if execution should continue, or False if cancelled.
+        """
         if self._cancel_event.is_set():
             return False
 
+        # If paused, wait until resume() or cancel() is signaled
         while not self._pause_event.is_set():
             if self._cancel_event.is_set():
                 return False
-            time.sleep(poll_interval)
+            time.sleep(0.05)
 
         return not self._cancel_event.is_set()
