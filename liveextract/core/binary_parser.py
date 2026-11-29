@@ -1,10 +1,7 @@
 """
-Binary parser for ZIP and ZIP64 file structures.
-Scans and parses:
-  - End of Central Directory (EOCD)
-  - ZIP64 End of Central Directory Locator & Record
-  - Central Directory file headers
-  - Local File Header prefixes (for zero-RTT skipping)
+Direct binary parser for ZIP and ZIP64 structures.
+Parses EOCD, ZIP64 EOCD Locator, ZIP64 EOCD Record, Central Directory records,
+and Local File Headers directly out of byte buffers without saving archives to disk.
 """
 
 import struct
@@ -19,52 +16,57 @@ ZIP64_EOCD_SIGNATURE = b"PK\x06\x06"
 CENTRAL_DIRECTORY_SIGNATURE = b"PK\x01\x02"
 LOCAL_FILE_HEADER_SIGNATURE = b"PK\x03\x04"
 
-# Fixed Header Byte Sizes
+# Fixed sizes
 EOCD_MIN_SIZE = 22
 ZIP64_LOCATOR_SIZE = 20
 ZIP64_EOCD_MIN_SIZE = 56
-CD_HEADER_FIXED_SIZE = 46
+CD_ENTRY_FIXED_SIZE = 46
 LOCAL_HEADER_MIN_SIZE = 30
 
 
-class CorruptArchiveError(ValueError):
-    """Raised when archive binary layout is malformed or corrupted."""
+class ZipFormatError(ValueError):
+    """Raised when ZIP binary data is corrupt, truncated, or invalid."""
     pass
 
 
 @dataclass
-class EOCDRecord:
+class EOCDInfo:
     disk_number: int
-    cd_start_disk: int
-    disk_records: int
-    total_records: int
+    disk_with_cd: int
+    disk_entries: int
+    total_entries: int
     cd_size: int
     cd_offset: int
-    comment_len: int
+    comment_length: int
     is_zip64: bool = False
     zip64_eocd_offset: Optional[int] = None
+    total_records: int = 0
 
 
 @dataclass
 class CentralDirectoryEntry:
     version_made_by: int
     version_needed: int
-    general_purpose_bit_flag: int
+    flags: int
     compression_method: int
     last_mod_time: int
     last_mod_date: int
     crc32: int
     compressed_size: int
     uncompressed_size: int
-    filename_len: int
-    extra_len: int
-    comment_len: int
+    filename_length: int
+    extra_field_length: int
+    comment_length: int
     disk_number_start: int
     internal_attr: int
     external_attr: int
     local_header_offset: int
     filename: str
-    is_dir: bool = False
+    extra_field: bytes = b""
+
+    @property
+    def is_dir(self) -> bool:
+        return self.filename.endswith("/") or (self.external_attr & 0x10 != 0)
 
     @property
     def crc32_hex(self) -> str:
@@ -72,83 +74,93 @@ class CentralDirectoryEntry:
 
 
 class ZipBinaryParser:
-    """Zero-disk binary parser operating directly on in-memory bytes."""
+    """Fast binary parsing routines operating directly on byte buffers."""
 
     @staticmethod
-    def find_eocd(tail_buffer: bytes, archive_size: int) -> EOCDRecord:
+    def find_eocd(buffer: bytes, archive_size: Optional[int] = None) -> EOCDInfo:
         """
-        Locate End of Central Directory record in the last `tail_buffer` bytes of archive.
-        Also parses ZIP64 locator if present.
+        Scan backward through buffer (typically last 64 KB of archive) to find EOCD signature.
+        Also parses ZIP64 locator if present immediately preceding EOCD.
         """
-        buf_len = len(tail_buffer)
+        buf_len = len(buffer)
         if buf_len < EOCD_MIN_SIZE:
-            raise CorruptArchiveError("Tail buffer too small to contain ZIP EOCD")
+            raise ZipFormatError(f"Buffer too small for EOCD ({buf_len} bytes < {EOCD_MIN_SIZE})")
 
-        # Scan backwards for EOCD signature
-        eocd_idx = tail_buffer.rfind(EOCD_SIGNATURE)
-        if eocd_idx == -1:
-            raise CorruptArchiveError("ZIP End of Central Directory (EOCD) signature not found")
+        # Scan backwards for EOCD_SIGNATURE
+        pos = buffer.rfind(EOCD_SIGNATURE)
+        if pos == -1:
+            raise ZipFormatError("Could not find End of Central Directory (EOCD) signature in tail buffer.")
 
-        eocd_data = tail_buffer[eocd_idx : eocd_idx + EOCD_MIN_SIZE]
-        if len(eocd_data) < EOCD_MIN_SIZE:
-            raise CorruptArchiveError("Truncated EOCD record")
+        eocd_bytes = buffer[pos : pos + EOCD_MIN_SIZE]
+        if len(eocd_bytes) < EOCD_MIN_SIZE:
+            raise ZipFormatError("Truncated EOCD header.")
 
         (
             _,
-            disk_num,
+            disk_no,
             cd_disk,
-            disk_recs,
-            total_recs,
+            disk_entries,
+            total_entries,
             cd_size,
             cd_offset,
             comment_len,
-        ) = struct.unpack("<4sHHHHIIH", eocd_data)
+        ) = struct.unpack("<4sHHHHIIH", eocd_bytes)
+
+        is_zip64 = False
+        z64_eocd_offset = None
+        total_recs = total_entries
 
         # Check for ZIP64 EOCD Locator immediately preceding standard EOCD
-        is_zip64 = False
-        z64_offset: Optional[int] = None
-
-        if eocd_idx >= ZIP64_LOCATOR_SIZE:
-            loc_idx = eocd_idx - ZIP64_LOCATOR_SIZE
-            loc_data = tail_buffer[loc_idx:eocd_idx]
-            if loc_data[:4] == ZIP64_EOCD_LOCATOR_SIGNATURE:
-                _, _, z64_eocd_off, _ = struct.unpack("<4sIQQ", loc_data[:20])
+        if pos >= ZIP64_LOCATOR_SIZE:
+            loc_candidate = buffer[pos - ZIP64_LOCATOR_SIZE : pos]
+            if loc_candidate[:4] == ZIP64_EOCD_LOCATOR_SIGNATURE:
+                _, _, z64_offset, _ = struct.unpack("<4sIQQ", loc_candidate)
                 is_zip64 = True
-                z64_offset = z64_eocd_off
+                z64_eocd_offset = z64_offset
 
-        # Or if standard 32-bit fields are saturated with 0xFFFFFFFF
-        if total_recs == 0xFFFF or cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+        # Check if 32-bit fields overflowed (0xFFFFFFFF or 0xFFFF)
+        if (
+            disk_entries == 0xFFFF
+            or total_entries == 0xFFFF
+            or cd_size == 0xFFFFFFFF
+            or cd_offset == 0xFFFFFFFF
+        ):
             is_zip64 = True
 
-        return EOCDRecord(
-            disk_number=disk_num,
-            cd_start_disk=cd_disk,
-            disk_records=disk_recs,
-            total_records=total_recs,
+        return EOCDInfo(
+            disk_number=disk_no,
+            disk_with_cd=cd_disk,
+            disk_entries=disk_entries,
+            total_entries=total_entries,
             cd_size=cd_size,
             cd_offset=cd_offset,
-            comment_len=comment_len,
+            comment_length=comment_len,
             is_zip64=is_zip64,
-            zip64_eocd_offset=z64_offset,
+            zip64_eocd_offset=z64_eocd_offset,
+            total_records=total_recs,
         )
 
     @staticmethod
-    def parse_central_directory(cd_buffer: bytes) -> List[CentralDirectoryEntry]:
-        """Parse all Central Directory file headers in memory."""
+    def parse_central_directory(buffer: bytes) -> List[CentralDirectoryEntry]:
+        """
+        Parse all Central Directory file headers in `buffer`.
+        Resolves ZIP64 extended information extra fields (0x0001) for >4GB files.
+        """
         entries: List[CentralDirectoryEntry] = []
-        buf_len = len(cd_buffer)
         offset = 0
+        buf_len = len(buffer)
 
-        while offset + CD_HEADER_FIXED_SIZE <= buf_len:
-            if cd_buffer[offset : offset + 4] != CENTRAL_DIRECTORY_SIGNATURE:
+        while offset + CD_ENTRY_FIXED_SIZE <= buf_len:
+            sig = buffer[offset : offset + 4]
+            if sig != CENTRAL_DIRECTORY_SIGNATURE:
                 break
 
-            hdr = cd_buffer[offset : offset + CD_HEADER_FIXED_SIZE]
+            header = buffer[offset : offset + CD_ENTRY_FIXED_SIZE]
             (
                 _,
                 version_made_by,
                 version_needed,
-                gp_flag,
+                flags,
                 comp_method,
                 mod_time,
                 mod_date,
@@ -161,87 +173,86 @@ class ZipBinaryParser:
                 disk_start,
                 int_attr,
                 ext_attr,
-                local_offset,
-            ) = struct.unpack("<4sHHHHHHIIIHHHHHII", hdr)
+                local_header_offset,
+            ) = struct.unpack("<4sHHHHHHIIIHHHHHII", header)
 
-            var_start = offset + CD_HEADER_FIXED_SIZE
-            var_end = var_start + fname_len + extra_len + comment_len
+            content_start = offset + CD_ENTRY_FIXED_SIZE
+            fname_end = content_start + fname_len
+            extra_end = fname_end + extra_len
+            comment_end = extra_end + comment_len
 
-            if var_end > buf_len:
-                raise CorruptArchiveError("Central Directory entry extends beyond buffer")
+            if comment_end > buf_len:
+                raise ZipFormatError("Truncated Central Directory entry.")
 
-            raw_fname = cd_buffer[var_start : var_start + fname_len]
-            # UTF-8 flag is bit 11 in general purpose bit flag
-            is_utf8 = bool(gp_flag & 0x0800)
+            raw_fname = buffer[content_start:fname_end]
+            # UTF-8 filename flag: bit 11 in general purpose bit flag
+            is_utf8 = bool(flags & 0x0800)
             try:
-                filename = raw_fname.decode("utf-8" if is_utf8 else "cp437", errors="replace")
-            except Exception:
-                filename = raw_fname.decode("latin1", errors="replace")
+                filename = raw_fname.decode("utf-8" if is_utf8 else "cp437")
+            except UnicodeDecodeError:
+                filename = raw_fname.decode("utf-8", errors="replace")
 
-            # Check extra field for ZIP64 extended information (Tag 0x0001)
-            extra_buf = cd_buffer[var_start + fname_len : var_start + fname_len + extra_len]
+            extra_bytes = buffer[fname_end:extra_end]
+
+            # Parse ZIP64 Extended Information Extra Field (tag 0x0001) if present
             if extra_len >= 4:
-                e_off = 0
-                while e_off + 4 <= extra_len:
-                    tag, tag_sz = struct.unpack("<HH", extra_buf[e_off : e_off + 4])
-                    payload = extra_buf[e_off + 4 : e_off + 4 + tag_sz]
-                    if tag == 0x0001:  # ZIP64 Extended Information
-                        p_off = 0
-                        if uncomp_size == 0xFFFFFFFF and p_off + 8 <= tag_sz:
-                            uncomp_size = struct.unpack("<Q", payload[p_off : p_off + 8])[0]
-                            p_off += 8
-                        if comp_size == 0xFFFFFFFF and p_off + 8 <= tag_sz:
-                            comp_size = struct.unpack("<Q", payload[p_off : p_off + 8])[0]
-                            p_off += 8
-                        if local_offset == 0xFFFFFFFF and p_off + 8 <= tag_sz:
-                            local_offset = struct.unpack("<Q", payload[p_off : p_off + 8])[0]
-                            p_off += 8
+                e_pos = 0
+                while e_pos + 4 <= extra_len:
+                    e_tag, e_size = struct.unpack("<HH", extra_bytes[e_pos : e_pos + 4])
+                    e_pos += 4
+                    if e_tag == 0x0001:  # ZIP64 Extended Information Extra Field
+                        z64_data = extra_bytes[e_pos : e_pos + e_size]
+                        z_pos = 0
+                        if uncomp_size == 0xFFFFFFFF and z_pos + 8 <= e_size:
+                            uncomp_size = struct.unpack("<Q", z64_data[z_pos : z_pos + 8])[0]
+                            z_pos += 8
+                        if comp_size == 0xFFFFFFFF and z_pos + 8 <= e_size:
+                            comp_size = struct.unpack("<Q", z64_data[z_pos : z_pos + 8])[0]
+                            z_pos += 8
+                        if local_header_offset == 0xFFFFFFFF and z_pos + 8 <= e_size:
+                            local_header_offset = struct.unpack("<Q", z64_data[z_pos : z_pos + 8])[0]
+                            z_pos += 8
                         break
-                    e_off += 4 + tag_sz
+                    e_pos += e_size
 
-            # Directory check: trailing slash or DOS directory attribute (0x10)
-            is_dir = filename.endswith("/") or bool(ext_attr & 0x10)
-
-            entries.append(
-                CentralDirectoryEntry(
-                    version_made_by=version_made_by,
-                    version_needed=version_needed,
-                    general_purpose_bit_flag=gp_flag,
-                    compression_method=comp_method,
-                    last_mod_time=mod_time,
-                    last_mod_date=mod_date,
-                    crc32=crc,
-                    compressed_size=comp_size,
-                    uncompressed_size=uncomp_size,
-                    filename_len=fname_len,
-                    extra_len=extra_len,
-                    comment_len=comment_len,
-                    disk_number_start=disk_start,
-                    internal_attr=int_attr,
-                    external_attr=ext_attr,
-                    local_header_offset=local_offset,
-                    filename=filename,
-                    is_dir=is_dir,
-                )
+            entry = CentralDirectoryEntry(
+                version_made_by=version_made_by,
+                version_needed=version_needed,
+                flags=flags,
+                compression_method=comp_method,
+                last_mod_time=mod_time,
+                last_mod_date=mod_date,
+                crc32=crc,
+                compressed_size=comp_size,
+                uncompressed_size=uncomp_size,
+                filename_length=fname_len,
+                extra_field_length=extra_len,
+                comment_length=comment_len,
+                disk_number_start=disk_start,
+                internal_attr=int_attr,
+                external_attr=ext_attr,
+                local_header_offset=local_header_offset,
+                filename=filename,
+                extra_field=extra_bytes,
             )
-
-            offset = var_end
+            entries.append(entry)
+            offset = comment_end
 
         return entries
 
     @staticmethod
-    def parse_local_header_prefix(header_30_bytes: bytes) -> Tuple[int, int]:
+    def parse_local_header_prefix(buffer: bytes) -> Tuple[int, int]:
         """
-        Parse fixed 30-byte Local File Header to determine exact filename and extra field lengths.
-        Allows skipping straight to raw compressed data payload without latency.
+        Parse fixed 30-byte Local File Header to extract (filename_length, extra_field_length).
+        Enables skipping straight to compressed payload with ZERO roundtrips.
         """
-        if len(header_30_bytes) < LOCAL_HEADER_MIN_SIZE:
-            raise CorruptArchiveError("Local file header prefix buffer too small")
+        if len(buffer) < LOCAL_HEADER_MIN_SIZE:
+            raise ZipFormatError(f"Buffer too short for Local File Header: {len(buffer)} bytes")
 
-        if header_30_bytes[:4] != LOCAL_FILE_HEADER_SIGNATURE:
-            raise CorruptArchiveError(f"Invalid Local File Header signature: {header_30_bytes[:4]}")
+        if buffer[:4] != LOCAL_FILE_HEADER_SIGNATURE:
+            raise ZipFormatError(f"Invalid Local File Header signature: {buffer[:4]}")
 
         _, _, _, _, _, _, _, _, _, fname_len, extra_len = struct.unpack(
-            "<4sHHHHHIIIHH", header_30_bytes[:LOCAL_HEADER_MIN_SIZE]
+            "<4sHHHHHIIIHH", buffer[:LOCAL_HEADER_MIN_SIZE]
         )
         return fname_len, extra_len
