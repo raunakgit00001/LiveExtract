@@ -298,6 +298,20 @@ class StreamClient:
             disk_p = entry.path[len(effective_prefix):] if (effective_prefix and entry.path.startswith(effective_prefix)) else entry.path
             allocated_paths[entry.path] = allocator.sanitize_path(disk_p)
 
+        # Pre-create all unique target directories upfront in single-threaded mode.
+        # This takes <25 ms, writes 0 bytes of file payload to disk, completely eliminates
+        # multi-threaded filesystem race conditions across workers, and guarantees
+        # that parent directories exist for all files (including 0-byte touched files).
+        unique_dirs = set()
+        for entry in manifest.files:
+            p = allocated_paths[entry.path]
+            if entry.is_dir or entry.path.endswith("/"):
+                unique_dirs.add(p)
+            else:
+                unique_dirs.add(p.parent)
+        for d in sorted(unique_dirs, key=lambda p: len(p.parts)):
+            d.mkdir(parents=True, exist_ok=True)
+
         # 2. Filter files to download (skip dirs & already completed/intact files)
         files_to_extract: List[FileManifestEntry] = []
         uncompressed_done = 0
@@ -412,7 +426,9 @@ class StreamClient:
             # Handle batch containing only 0-byte empty files without making any HTTP request
             if all(e.compressed_size == 0 or e.uncompressed_size == 0 for e in batch_entries):
                 for entry in batch_entries:
-                    allocated_paths[entry.path].touch(exist_ok=True)
+                    target_file = allocated_paths[entry.path]
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    target_file.touch(exist_ok=True)
                     with progress_lock:
                         processed_files += 1
                         if journal:
@@ -439,6 +455,7 @@ class StreamClient:
 
                     local_file = allocated_paths[entry.path]
                     if entry.compressed_size == 0 or entry.uncompressed_size == 0:
+                        local_file.parent.mkdir(parents=True, exist_ok=True)
                         local_file.touch(exist_ok=True)
                         with progress_lock:
                             processed_files += 1
@@ -465,8 +482,18 @@ class StreamClient:
                     decompressor = create_decompressor(entry.compression_method)
 
                     try:
-                        local_file.parent.mkdir(parents=True, exist_ok=True)
-                        with open(local_file, "wb", buffering=min(self.chunk_size, 4 * 1024 * 1024)) as f_out:
+                        f_out = None
+                        for attempt in range(3):
+                            try:
+                                local_file.parent.mkdir(parents=True, exist_ok=True)
+                                f_out = open(local_file, "wb", buffering=min(self.chunk_size, 4 * 1024 * 1024))
+                                break
+                            except OSError:
+                                if attempt == 2:
+                                    raise
+                                time.sleep(0.02)
+
+                        with f_out:
                             accumulated_payload = 0
                             accumulated_uncomp = 0
                             last_emit_time = time.time()

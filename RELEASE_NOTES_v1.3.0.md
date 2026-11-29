@@ -24,7 +24,12 @@
 - **Precision Monogram (L·E)**: Architectural dark slate frame with kinetic cyan/blue streaming rails and an emerald green cryptographic integrity pip.
 - **Zero-Blur Scaling**: Features native uncompressed DIB mipmaps (16, 24, 32, 48, 64, 128 px) and 256 px PNG. Sharp, crisp visuals in Windows File Explorer, taskbar, Alt+Tab, and desktop shortcuts on 1080p, 1440p, 4K, and 8K displays.
 
-### 5. High-Throughput Speed Profiles
+### 5. Multi-Threaded Directory Pre-Creation & Deep Package Robustness
+- **Zero Race Condition Directory Handling**: Upfront single-threaded directory creation guarantees parent folders exist before worker threads write files, eliminating concurrent `mkdir`/`touch` filesystem collisions on Windows NTFS.
+- **0-Byte and Empty File Defense**: Properly ensures parent directories for empty files (such as Python `__init__.py` and marker files in complex software archives like Blender) without triggering `FileNotFoundError`.
+- **Differential Disk Space Checking**: When repairing or resuming, available space is checked strictly against the delta of missing/corrupted bytes rather than the full archive size.
+
+### 6. High-Throughput Speed Profiles
 - **⚡ Max Speed**: 8 parallel workers, 1 MB streaming chunks, 64 MB contiguous batch coalescing, 4 MB TCP window, and 96 MB RAM cache for gigabit line saturation.
 - **🌿 Optimized**: 4 workers, 256 KB chunks, 32 MB batches, 2 MB TCP window, and 32 MB RAM cache for balanced multitasking while gaming.
 
@@ -43,7 +48,7 @@
 
 | Asset | Size | SHA-256 Checksum |
 | :--- | :--- | :--- |
-| `LiveExtract-Portable-Windows-x64.zip` | 12.35 MB | `BECEC63E52A0D5CC6E323BCF4A8C89A08E8FBAF125144ADA49B9B55939D4105D` |
+| `LiveExtract-Portable-Windows-x64.zip` | 12.35 MB | `5C2D943FCF2B339288D76AC070F15B551573D006D0E8853BD4F17025DA66A9BF` |
 
 Verify integrity on Windows PowerShell:
 ```powershell
