@@ -1,88 +1,78 @@
 """
-Data models and serialization for ArchiveManifest and FileManifestEntry.
+Data structures representing archive layouts and individual file entries.
 """
 
-import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
+import zipfile
 
 
 @dataclass
 class FileManifestEntry:
-    """Represents a single file or directory inside an archive."""
     path: str
     is_dir: bool
     uncompressed_size: int
     compressed_size: int
-    compression_method: int = 8          # 0=STORED, 8=DEFLATE, 12=BZIP2, 14=LZMA, 93=ZSTD
-    crc32: Optional[str] = None          # Hex string (e.g. "4A2F8B1C")
-    local_header_offset: int = 0
-    raw_data_offset: int = -1            # Offset to raw compressed payload
-    raw_data_end: int = -1               # End offset of raw compressed payload
+    compression_method: int
+    crc32: Optional[str]
+    local_header_offset: int
+    raw_data_offset: int = -1
+    raw_data_end: int = -1
 
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "FileManifestEntry":
-        return cls(
-            path=data["path"],
-            is_dir=data.get("is_dir", False),
-            uncompressed_size=data["uncompressed_size"],
-            compressed_size=data["compressed_size"],
-            compression_method=data.get("compression_method", 8),
-            crc32=data.get("crc32"),
-            local_header_offset=data.get("local_header_offset", 0),
-            raw_data_offset=data.get("raw_data_offset", -1),
-            raw_data_end=data.get("raw_data_end", -1),
-        )
+    @property
+    def filename(self) -> str:
+        return Path(self.path).name
 
 
 @dataclass
 class ArchiveManifest:
-    """Complete structural manifest of an archive."""
     archive_name: str
     total_archive_size: int
     total_uncompressed_size: int
     total_files: int
     total_dirs: int
-    files: List[FileManifestEntry]
+    files: List[FileManifestEntry] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "archive_name": self.archive_name,
-            "total_archive_size": self.total_archive_size,
-            "total_uncompressed_size": self.total_uncompressed_size,
-            "total_files": self.total_files,
-            "total_dirs": self.total_dirs,
-            "files": [f.to_dict() for f in self.files],
-        }
+    @property
+    def compression_ratio(self) -> float:
+        if self.total_uncompressed_size == 0:
+            return 1.0
+        return self.total_archive_size / self.total_uncompressed_size
 
-    def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent)
 
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ArchiveManifest":
-        files = [FileManifestEntry.from_dict(f) for f in data.get("files", [])]
-        return cls(
-            archive_name=data["archive_name"],
-            total_archive_size=data["total_archive_size"],
-            total_uncompressed_size=data["total_uncompressed_size"],
-            total_files=data["total_files"],
-            total_dirs=data["total_dirs"],
-            files=files,
+def generate_manifest_from_zip(zip_path: Path) -> ArchiveManifest:
+    """Helper for testing: generate manifest from local zip file using zipfile module."""
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        entries = []
+        tot_uncomp = 0
+        file_count = 0
+        dir_count = 0
+        for info in zf.infolist():
+            is_d = info.is_dir()
+            if is_d:
+                dir_count += 1
+            else:
+                file_count += 1
+                tot_uncomp += info.file_size
+            crc_hex = f"{info.CRC:08X}" if info.CRC else None
+            entries.append(
+                FileManifestEntry(
+                    path=info.filename,
+                    is_dir=is_d,
+                    uncompressed_size=info.file_size,
+                    compressed_size=info.compress_size,
+                    compression_method=info.compress_type,
+                    crc32=crc_hex,
+                    local_header_offset=info.header_offset,
+                )
+            )
+
+        return ArchiveManifest(
+            archive_name=zip_path.name,
+            total_archive_size=zip_path.stat().st_size,
+            total_uncompressed_size=tot_uncomp,
+            total_files=file_count,
+            total_dirs=dir_count,
+            files=entries,
         )
-
-    @classmethod
-    def from_json(cls, json_str: str) -> "ArchiveManifest":
-        return cls.from_dict(json.loads(json_str))
-
-    def save_file(self, path: Path) -> None:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2)
-
-    @classmethod
-    def load_file(cls, path: Path) -> "ArchiveManifest":
-        with open(path, "r", encoding="utf-8") as f:
-            return cls.from_dict(json.load(f))

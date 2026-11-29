@@ -1,41 +1,24 @@
 """
-Stream extraction runtime controller.
-Supports thread-safe Pause, Resume, and Cancellation across parallel workers.
+State machine and thread-safe controller for streaming extractions.
+Provides Pause, Resume, and Cancel coordination across worker threads.
 """
 
 import threading
-import time
-from enum import Enum
 from typing import Optional
-
-
-class StreamStatus(Enum):
-    IDLE = "idle"
-    STREAMING = "streaming"
-    PAUSED = "paused"
-    COMPLETED = "completed"
-    CANCELLED = "cancelled"
-    FAILED = "failed"
 
 
 class StreamController:
     """
-    Thread-safe controller shared across StreamClient worker threads.
-    Allows desktop UI and CLI signals to pause, resume, or abort streaming instantly.
+    Coordinates pause, resume, and cancellation across parallel extraction threads.
+    Thread-safe and lightweight.
     """
 
     def __init__(self):
-        self._lock = threading.Lock()
         self._pause_event = threading.Event()
-        self._pause_event.set()  # Unpaused initially
-        self._cancel_event = threading.Event()
-        self._status = StreamStatus.IDLE
-        self._error_message: Optional[str] = None
-
-    @property
-    def status(self) -> StreamStatus:
-        with self._lock:
-            return self._status
+        self._pause_event.set()  # Initially unpaused (running)
+        self._cancel_flag = threading.Event()
+        self._lock = threading.Lock()
+        self._status = "idle"  # idle | running | paused | cancelled | completed | failed
 
     @property
     def is_paused(self) -> bool:
@@ -43,66 +26,61 @@ class StreamController:
 
     @property
     def is_cancelled(self) -> bool:
-        return self._cancel_event.is_set()
+        return self._cancel_flag.is_set()
 
-    def start(self) -> None:
+    @property
+    def status(self) -> str:
         with self._lock:
-            self._status = StreamStatus.STREAMING
-            self._pause_event.set()
-            self._cancel_event.clear()
-            self._error_message = None
+            return self._status
+
+    def set_status(self, new_status: str) -> None:
+        with self._lock:
+            self._status = new_status
 
     def pause(self) -> None:
+        """Pause worker threads on next chunk boundary."""
         with self._lock:
-            if self._status == StreamStatus.STREAMING:
-                self._status = StreamStatus.PAUSED
-                self._pause_event.clear()
+            self._pause_event.clear()
+            self._status = "paused"
 
     def resume(self) -> None:
+        """Resume paused worker threads."""
         with self._lock:
-            if self._status == StreamStatus.PAUSED:
-                self._status = StreamStatus.STREAMING
-                self._pause_event.set()
+            self._pause_event.set()
+            self._status = "running"
 
     def cancel(self) -> None:
+        """Signal all workers to abort immediately."""
         with self._lock:
-            self._status = StreamStatus.CANCELLED
-            self._cancel_event.set()
-            self._pause_event.set()  # Unblock paused threads so they can exit cleanly
-
-    def fail(self, message: str) -> None:
-        with self._lock:
-            self._status = StreamStatus.FAILED
-            self._error_message = message
-            self._cancel_event.set()
+            self._cancel_flag.set()
+            # Must unpause so any waiting threads wake up and see cancel flag
             self._pause_event.set()
+            self._status = "cancelled"
 
-    def set_status(self, status: str) -> None:
+    def start(self) -> None:
+        """Reset state and mark extraction running."""
         with self._lock:
-            for s in StreamStatus:
-                if s.value == status:
-                    self._status = s
-                    break
+            self._pause_event.set()
+            self._cancel_flag.clear()
+            self._status = "running"
 
     def reset(self) -> None:
+        """Reset controller to clean idle state."""
         with self._lock:
-            self._status = StreamStatus.IDLE
             self._pause_event.set()
-            self._cancel_event.clear()
-            self._error_message = None
+            self._cancel_flag.clear()
+            self._status = "idle"
 
     def check_and_wait(self) -> bool:
         """
-        Called by worker threads before processing each chunk or file.
-        Returns True if execution should continue, or False if cancelled.
+        Called by worker threads before and after reading chunks.
+        Blocks while paused.
+        Returns True if worker should continue, False if extraction was cancelled.
         """
-        if self._cancel_event.is_set():
+        if self._cancel_flag.is_set():
             return False
 
-        # If paused, wait until resume() or cancel() is signaled
-        while not self._pause_event.is_set():
-            if self._cancel_event.is_set():
-                return False
-            time.sleep(0.05)
+        # Blocks here until resumed or cancelled
+        self._pause_event.wait()
 
-        return not self._cancel_event.is_set()
+        return not self._cancel_flag.is_set()

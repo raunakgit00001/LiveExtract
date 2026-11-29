@@ -1,69 +1,81 @@
 """
-Tests for liveextract.core.verifier module.
+Unit tests for the live integrity verification engine (verify_destination).
 """
 
-import json
-import shutil
-import tempfile
 import unittest
+import tempfile
+import shutil
 from pathlib import Path
 
-from liveextract.core.checksum import calculate_file_crc32
-from liveextract.core.manifest import ArchiveManifest, FileManifestEntry
+from tests.make_test_archive import write_sample_zip_file
+from liveextract.core.manifest import generate_manifest_from_zip
+from liveextract.client.stream_client import StreamClient
 from liveextract.core.verifier import verify_destination
 
 
 class TestVerifier(unittest.TestCase):
     def setUp(self):
-        self.test_dir = Path(tempfile.mkdtemp(prefix="liveextract_verifier_test_"))
-        self.target_dir = self.test_dir / "target"
-        self.target_dir.mkdir(parents=True, exist_ok=True)
+        self.temp_root = Path(tempfile.mkdtemp())
+        self.zip_file = self.temp_root / "test_verify.zip"
+        write_sample_zip_file(self.zip_file, num_files=6, file_size_kb=16)
 
-        self.f1 = self.target_dir / "data.bin"
-        self.f1.write_bytes(b"DATA_FILE_CONTENTS_12345")
-        self.crc1 = calculate_file_crc32(self.f1)
+        self.dest_dir = self.temp_root / "extracted"
+        self.manifest = generate_manifest_from_zip(self.zip_file)
 
-        self.f2 = self.target_dir / "sub" / "text.txt"
-        self.f2.parent.mkdir(parents=True, exist_ok=True)
-        self.f2.write_bytes(b"SUB_FOLDER_TEXT")
-        self.crc2 = calculate_file_crc32(self.f2)
-
-        # Write state journal
-        state = {
-            "version": 1,
-            "archive_source": "http://example.com/test.zip",
-            "completed_files": {
-                "data.bin": {"crc32": self.crc1, "size": len(self.f1.read_bytes())},
-                "sub/text.txt": {"crc32": self.crc2, "size": len(self.f2.read_bytes())},
-            },
-            "status": "completed",
-        }
-        with open(self.target_dir / ".extract_state.json", "w", encoding="utf-8") as f:
-            json.dump(state, f)
+        # Perform initial extraction
+        client = StreamClient()
+        res = client.extract_from_manifest(
+            manifest=self.manifest,
+            archive_source=str(self.zip_file),
+            target_dir=self.dest_dir,
+        )
+        self.assertEqual(res["status"], "completed")
 
     def tearDown(self):
-        shutil.rmtree(self.test_dir, ignore_errors=True)
+        shutil.rmtree(self.temp_root, ignore_errors=True)
 
-    def test_verify_all_intact(self):
-        rep = verify_destination(self.target_dir, "http://example.com/test.zip")
-        self.assertTrue(rep.is_valid)
-        self.assertEqual(len(rep.intact_files), 2)
-        self.assertEqual(len(rep.missing_files), 0)
-        self.assertEqual(len(rep.corrupted_files), 0)
+    def test_verify_intact_destination(self):
+        report = verify_destination(self.dest_dir, archive_source=str(self.zip_file))
+        self.assertTrue(report.is_valid)
+        self.assertEqual(len(report.missing_files), 0)
+        self.assertEqual(len(report.corrupted_files), 0)
+        self.assertGreater(len(report.intact_files), 0)
+        self.assertEqual(report.failure_summary, "All files intact and verified.")
 
-    def test_verify_detects_missing(self):
-        self.f1.unlink()
-        rep = verify_destination(self.target_dir, "http://example.com/test.zip")
-        self.assertFalse(rep.is_valid)
-        self.assertEqual(len(rep.missing_files), 1)
-        self.assertIn("data.bin", rep.missing_files)
+    def test_verify_detects_missing_file(self):
+        # Delete one file
+        target_files = [p for p in self.dest_dir.rglob("*") if p.is_file() and not p.name.startswith(".")]
+        self.assertGreater(len(target_files), 0)
+        deleted = target_files[0]
+        deleted.unlink()
 
-    def test_verify_detects_corrupted(self):
-        self.f2.write_bytes(b"MODIFIED_CORRUPT_BYTES")
-        rep = verify_destination(self.target_dir, "http://example.com/test.zip")
-        self.assertFalse(rep.is_valid)
-        self.assertEqual(len(rep.corrupted_files), 1)
-        self.assertIn("sub/text.txt", rep.corrupted_files)
+        report = verify_destination(self.dest_dir, archive_source=str(self.zip_file))
+        self.assertFalse(report.is_valid)
+        self.assertEqual(len(report.missing_files), 1)
+        self.assertIn("1 missing", report.failure_summary)
+
+    def test_verify_detects_corrupted_file(self):
+        # Corrupt one file
+        target_files = [p for p in self.dest_dir.rglob("*") if p.is_file() and not p.name.startswith(".")]
+        self.assertGreater(len(target_files), 0)
+        corrupted = target_files[0]
+        corrupted.write_bytes(b"\x00" * corrupted.stat().st_size)
+
+        report = verify_destination(self.dest_dir, archive_source=str(self.zip_file))
+        self.assertFalse(report.is_valid)
+        self.assertEqual(len(report.corrupted_files), 1)
+        self.assertIn("1 corrupted", report.failure_summary)
+
+    def test_verify_progress_callback(self):
+        events = []
+
+        def cb(progress):
+            events.append(progress)
+
+        report = verify_destination(self.dest_dir, archive_source=str(self.zip_file), progress_cb=cb)
+        self.assertTrue(report.is_valid)
+        self.assertGreater(len(events), 0)
+        self.assertEqual(events[-1].percent, 100.0)
 
 
 if __name__ == "__main__":
