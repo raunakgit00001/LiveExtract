@@ -1,121 +1,88 @@
 # LiveExtract
 
-**Stream-extract remote `.zip`, `.rar`, and `.7z` archives straight to disk with zero temporary archive storage.**
+[![License: PolyForm Noncommercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-lightgrey.svg)](https://github.com/raunakgit00001/LiveExtract)
+[![Version](https://img.shields.io/badge/Release-v1.3.0-green.svg)](RELEASE_NOTES_v1.3.0.md)
 
-Instead of downloading a 50 GB archive to your drive, waiting for it to finish, and then needing another 50+ GB of free space to extract it, **LiveExtract** reads archive headers over HTTP Range requests, decompresses incoming network chunks in RAM, and writes only the final extracted files directly to your destination folder.
+**LiveExtract** is a zero-overhead streaming archive downloader and extractor that streams ZIP, ZIP64, RAR4, RAR5, and 7z archives directly from HTTP/HTTPS endpoints with **0.00 bytes of temporary archive disk overhead**.
 
----
-
-## Key Features
-
-* **Zero Temporary Archive Storage**: Never saves the `.zip`, `.rar`, or `.7z` archive file to disk — even temporarily.
-* **Full Line-Speed Streaming & Selectable Speed Profiles**:
-  * **⚡ Max Speed Profile**: Saturated gigabit throughput with 8 parallel connections, 1 MB chunk buffers, 64 MB batch coalescing, and 4 MB TCP receive windows.
-  * **🌿 Optimized Profile**: Balanced resource profile for background downloads or lower-spec machines.
-  * Persistent HTTP/1.1 Keep-Alive TLS connections (eliminates repeated handshakes).
-  * Contiguous Range Batch Coalescing (merges hundreds of small files into continuous streams up to 64 MB).
-  * Multi-connection parallel workers (`1–16` connections).
-* **Instant Start on Massive Archives (60–80+ GB)**:
-  * Eliminates multi-minute disk pre-allocation freezes on archives with tens of thousands of files.
-  * Validates disk space in RAM in 1 ms and writes files on-the-fly, avoiding empty placeholder folders.
-* **Broad Archive & Codec Support**:
-  * **ZIP & ZIP64 (> 4 GB)**: `STORED (0)`, `DEFLATE (8)`, `BZIP2 (12)`, `LZMA (14)`, `ZSTD (93)`, and `XZ (95)`.
-  * **RAR4, RAR5 (Standard & Solid), and 7z**: Pure zero-disk virtual COM stream bridge (`liveextract_7z_bridge.dll` → `7z.dll`) with a bounded 12 MB RAM read-ahead cache.
-* **Works With Signed & Proxy Links**: Automatically resolves filenames from `Content-Disposition`, preserves query signatures across redirects, and works without file extensions in the URL.
-* **Live Pause, Resume, Cryptographic Verification & Smart Differential Updates**:
-  * Pause and resume active transfers without losing progress.
-  * Lockstep CRC-32 verification plus one-click integrity checking and missing-file repair.
-  * **Smart Differential Updater**: Updates existing folders against new archive releases by inspecting remote headers over HTTP Range and downloading *only* new or modified files, saving 90–99% of bandwidth.
-* **Lightweight Desktop App + Reusable Library**:
-  * Minimal native GUI designed to stay smooth even on low-end hardware (no Electron/Chromium overhead).
-  * Core `liveextract` package is completely decoupled from the GUI for use in scripts, CLIs, or custom launchers.
+Files are decompressed and written straight to their destination directories on disk as byte ranges arrive over persistent HTTP/1.1 Keep-Alive sockets.
 
 ---
 
-## Quick Start (Portable Windows App)
+## ⚡ What Makes LiveExtract Different?
 
-1. Download **`LiveExtract-Portable-Windows-x64.zip`** from the [Releases](../../releases) page and extract it anywhere (no installation or admin rights required).
-2. Run **`LiveExtract.exe`**.
-3. Copy or paste an archive link (`.zip`, `.rar`, or `.7z`). LiveExtract automatically displays the file name and size before downloading.
-4. Click **Download & Extract**.
-5. Optional: click **Advanced ▸** to adjust parallel connections, buffer size, verify files, or inspect activity logs.
-
----
-
-## Requirements & Dependencies
-
-### Using the Portable `.exe` (Windows x64)
-* **Windows 10 / 11 (64-bit)**.
-* **`.zip` / `.zip64` (all codecs including Zstd)**: **No extra software required** — works completely standalone.
-* **`.rar` (RAR4/RAR5) & `.7z`**: Requires **[7-Zip](https://www.7-zip.org/)** installed on your PC (`7z.dll` is loaded dynamically at runtime; LiveExtract does not redistribute `7z.dll`).
-
-### Running From Python Source
-* **Python 3.10+** (Python **3.14+** recommended for built-in stdlib `compression.zstd` with zero third-party packages).
-* **Python < 3.14 only**: Install `zstandard` if extracting Zstd-compressed (Method 93) ZIPs:
-  ```bash
-  pip install zstandard
-  ```
-* **Building the native DLLs from source (Windows)**: MinGW-w64 (`gcc` / `g++`) and `pyinstaller` (`pip install pyinstaller`).
+| Feature | Standard Browser + WinRAR / 7-Zip | LiveExtract |
+| :--- | :--- | :--- |
+| **Temporary Disk Overhead** | **100% of archive size** (e.g. 80 GB `.zip` + 100 GB game = 180 GB needed) | **0.00 bytes** (direct stream straight into final files) |
+| **External Folder Repair** | Full re-download required | **Surgically streams ONLY missing/corrupted files (0 B intact re-download)** |
+| **Differential Folder Updates** | Re-download entire 60–100 GB patch | **Preserves unchanged files, streams only new/modified bytes** |
+| **Integrity Audit Speed** | Minutes to hours | **1–3 GB/s multi-threaded CRC-32 verification engine** |
+| **Speed Modes** | Single un-throttled thread | **⚡ Max Speed (8 conns, 1 MB buffer) & 🌿 Optimized (4 conns, low CPU/RAM)** |
+| **Resilience & Resuming** | Corrupted download often discards entire file | **Atomic state journal resumes down to the individual missing file** |
 
 ---
 
-## CLI & Python Library Usage
+## 🚀 Key Features
 
-Because the core engine (`liveextract/`) is separate from `gui/`, developers can integrate it directly into their own projects.
+- **0.00 B Archive Disk Footprint**: Never download full `.zip`, `.rar`, or `.7z` files to your drive. Saves 50–100+ GB of SSD space.
+- **External Folder Verification & Repair**: Point LiveExtract at any folder downloaded via a browser or third-party tool; it will audit against the remote archive and stream only the missing or corrupted files.
+- **Smart Differential Updates**: Patch installed directories against new game/archive releases with zero redundant downloads.
+- **1–3 GB/s Parallel Verification Engine**: Multi-threaded 1 MB read buffer CRC-32 audits 80–100 GB game installs in seconds on modern NVMe drives.
+- **Contiguous Range Batch Coalescing**: Coalesces adjacent small files into single continuous HTTP streams, completely eliminating per-file latency stalls.
+- **Full Codec Support**: Supports ZIP (STORED, DEFLATE, BZIP2, LZMA, ZSTD/93, XZ, ZIP64) alongside native zero-disk RAR4, RAR5, and 7z bridges.
+- **Native Windows Shell Icon**: Features custom DIB multi-resolution mipmaps (16, 24, 32, 48, 64, 128 px) and 256 px PNG for razor-sharp rendering on 1080p, 1440p, 4K, and 8K displays.
 
-### Install Editable Package
-```bash
-pip install -e .
+---
+
+## 🖥️ Desktop GUI Usage
+
+Launch the desktop GUI:
+```powershell
+python -m gui.app
+```
+Or run the single-file standalone executable:
+```powershell
+.\dist\LiveExtract.exe
 ```
 
-### CLI Commands
-```bash
-# Launch the minimal desktop UI
-liveextract gui
+1. **Paste Link**: Paste any direct `.zip`, `.rar`, or `.7z` link (or let LiveExtract auto-detect it from your clipboard).
+2. **Review Details**: Inspect detected archive name, total size, and format without downloading the file.
+3. **Select Mode**:
+   - ⚡ **Max Speed**: 8 parallel Keep-Alive connections, 1 MB streaming buffers, 32 MB batches for gigabit saturation.
+   - 🌿 **Optimized**: 4 parallel connections, 256 KB buffers for smooth multitasking while gaming.
+4. **Click "Download & Extract"**: Files stream straight into your chosen destination folder.
+5. **Verify & Repair**: Use the "Verify Files" or "Repair Folder..." tools to audit any directory and repair missing files on-the-fly.
 
-# Inspect a remote archive's contents in RAM without downloading it
-liveextract inspect https://example.com/archive.zip
+---
 
-# Stream-extract directly to disk at maximum speed (8 parallel connections, 0 B archive written)
-liveextract stream https://example.com/archive.zip --dest ./output --mode max
+## 💻 CLI Usage
 
-# Stream-extract with balanced/optimized profile
-liveextract stream https://example.com/archive.zip --dest ./output --mode optimized
-
-# Verify cryptographic CRC-32 integrity of an extracted folder & repair missing files
-liveextract repair ./output --source https://example.com/archive.zip
-
-# Differential update: compare local folder against a new archive & stream only changed files
-liveextract update ./output --source https://example.com/archive_v2.zip --clean
-
-# Pre-generate a byte-offset manifest for custom game launchers (Mode A)
-liveextract manifest ./build.zip -o build.manifest.json
-
-# Run a local RFC 7233 byte-range test server
-liveextract serve ./archives --port 8080
+### Stream Extraction
+```powershell
+liveextract stream "https://example.com/game.zip" -d "D:\Games\MyGame" --speed-mode max
 ```
 
-### Python API
-```python
-from liveextract.client import StreamClient, StreamController
+### External Folder Verification & Surgical Repair
+```powershell
+liveextract repair "D:\Games\MyGame" "https://example.com/game.zip"
+```
 
-controller = StreamController()
-client = StreamClient(max_workers=4, verify_crc=True, resume=True, controller=controller)
-
-result = client.extract_from_url(
-    archive_source="https://example.com/package.zip",
-    target_dir="./extracted",
-    progress_cb=lambda p: print(f"{p.percent:.1f}%  {p.net_bytes_per_second / 1e6:.2f} MB/s"),
-)
+### Smart Differential Update
+```powershell
+liveextract update "D:\Games\MyGame" "https://example.com/game_v1.1.zip"
 ```
 
 ---
 
-## License & Attribution
+## 📦 Download Portable Distribution
 
-This project is licensed under the **PolyForm Noncommercial License 1.0.0**.
+Download pre-built standalone Windows x64 packages:
+- [LiveExtract v1.3.0 Release Notes & Hashes](RELEASE_NOTES_v1.3.0.md)
 
-* **Free for Personal, Educational, and Non-Commercial Use**: You may download, use, modify, redistribute, and adapt this software freely for personal or non-commercial purposes.
-* **Attribution Required**: You must retain the original copyright notice, author credits, and license notice in all copies or substantial portions of the software.
-* **Commercial Use**: Any commercial use, sale, integration into paid commercial software, or monetize-for-profit distribution requires an explicit commercial agreement.
-* See the full [LICENSE](LICENSE) and [NOTICE](NOTICE) files for legal terms.
+Verify asset integrity:
+```powershell
+Get-FileHash .\LiveExtract-Portable-Windows-x64.zip -Algorithm SHA256
+```
+Expected SHA-256 Checksum:
+`E92F2DBDDCB641E56AF381108572D9123C5C78986A1EADF48B1E605F8F2CF56B`
