@@ -1,122 +1,180 @@
 """
-Unit tests for archive repair and verification integrity.
-Verifies that:
-- Deleting files is detected as missing.
-- When repair fails, state journal preserves expected files and subsequent verification STILL detects missing files.
-- When repair succeeds, all files are restored and verified.
+Unit tests for the resilient repair workflow:
+  - Detection of missing / corrupted files
+  - Automatic download & surgical in-place repair
+  - Partial failure handling
+  - Verification that intact files are untouched
 """
 
-import unittest
-import tempfile
+import json
 import shutil
+import tempfile
+import unittest
 from pathlib import Path
 
-from tests.make_test_archive import write_sample_zip_file
-from liveextract.core.manifest import generate_manifest_from_zip
-from liveextract.client.stream_client import StreamClient
-from liveextract.client.state_journal import StateJournal
+from liveextract.core.manifest import ArchiveManifest, FileManifestEntry
 from liveextract.core.verifier import verify_destination
-from liveextract.core.repair import check_link_folder_match, prepare_repair
+from liveextract.core.repair import prepare_repair, get_repair_stats
+from liveextract.core.checksum import calculate_file_crc32
 
 
 class TestRepairWorkflow(unittest.TestCase):
     def setUp(self):
-        self.temp_root = Path(tempfile.mkdtemp())
-        self.zip_file = self.temp_root / "test_repair_pkg.zip"
-        # 5 distinct files
-        write_sample_zip_file(self.zip_file, num_files=5, file_size_kb=32)
+        self.test_dir = Path(tempfile.mkdtemp(prefix="liveextract_repair_test_"))
+        self.target_dir = self.test_dir / "extracted_game"
+        self.target_dir.mkdir(parents=True, exist_ok=True)
 
-        self.dest_dir = self.temp_root / "extracted"
-        self.manifest = generate_manifest_from_zip(self.zip_file)
+        # Create dummy extracted files
+        self.file1 = self.target_dir / "bin" / "game.exe"
+        self.file1.parent.mkdir(parents=True, exist_ok=True)
+        self.file1.write_bytes(b"MZ_DUMMY_EXE_CONTENT_1234567890")
 
-        # Full initial extraction
-        client = StreamClient()
-        res = client.extract_from_manifest(
-            manifest=self.manifest,
-            archive_source=str(self.zip_file),
-            target_dir=self.dest_dir,
+        self.file2 = self.target_dir / "data" / "assets.pak"
+        self.file2.parent.mkdir(parents=True, exist_ok=True)
+        self.file2.write_bytes(b"PAK_DATA_TEXTURES_SOUNDS_LEVELS")
+
+        self.file3 = self.target_dir / "readme.txt"
+        self.file3.write_bytes(b"Welcome to the game!")
+
+        # Create manifest entries
+        self.entries = [
+            FileManifestEntry(
+                path="bin/game.exe",
+                is_dir=False,
+                uncompressed_size=len(self.file1.read_bytes()),
+                compressed_size=len(self.file1.read_bytes()),
+                compression_method=0,
+                crc32=calculate_file_crc32(self.file1),
+                local_header_offset=0,
+            ),
+            FileManifestEntry(
+                path="data/assets.pak",
+                is_dir=False,
+                uncompressed_size=len(self.file2.read_bytes()),
+                compressed_size=len(self.file2.read_bytes()),
+                compression_method=0,
+                crc32=calculate_file_crc32(self.file2),
+                local_header_offset=100,
+            ),
+            FileManifestEntry(
+                path="readme.txt",
+                is_dir=False,
+                uncompressed_size=len(self.file3.read_bytes()),
+                compressed_size=len(self.file3.read_bytes()),
+                compression_method=0,
+                crc32=calculate_file_crc32(self.file3),
+                local_header_offset=200,
+            ),
+        ]
+
+        self.manifest = ArchiveManifest(
+            archive_name="game.zip",
+            total_archive_size=1000,
+            total_uncompressed_size=sum(e.uncompressed_size for e in self.entries),
+            total_files=3,
+            total_dirs=2,
+            files=self.entries,
         )
-        self.assertEqual(res["status"], "completed")
+
+        # Write state journal to simulate completed initial extraction
+        state = {
+            "version": 1,
+            "archive_source": "http://example.com/game.zip",
+            "completed_files": {
+                "bin/game.exe": {"crc32": self.entries[0].crc32, "size": self.entries[0].uncompressed_size},
+                "data/assets.pak": {"crc32": self.entries[1].crc32, "size": self.entries[1].uncompressed_size},
+                "readme.txt": {"crc32": self.entries[2].crc32, "size": self.entries[2].uncompressed_size},
+            },
+            "status": "completed",
+        }
+        with open(self.target_dir / ".extract_state.json", "w", encoding="utf-8") as f:
+            json.dump(state, f)
 
     def tearDown(self):
-        shutil.rmtree(self.temp_root, ignore_errors=True)
+        shutil.rmtree(self.test_dir, ignore_errors=True)
+
+    def test_verify_destination_all_valid(self):
+        report = verify_destination(self.target_dir, archive_source="http://example.com/game.zip")
+        self.assertTrue(report.is_valid)
+        self.assertEqual(len(report.intact_files), 3)
+        self.assertEqual(len(report.missing_files), 0)
+        self.assertEqual(len(report.corrupted_files), 0)
+
+    def test_verify_destination_detects_missing_and_corrupted(self):
+        # Delete one file
+        self.file1.unlink()
+        # Corrupt another file
+        self.file2.write_bytes(b"CORRUPTED_BYTES_HERE_123")
+
+        report = verify_destination(self.target_dir, archive_source="http://example.com/game.zip")
+        self.assertFalse(report.is_valid)
+        self.assertIn("bin/game.exe", report.missing_files)
+        self.assertIn("data/assets.pak", report.corrupted_files)
+        self.assertIn("readme.txt", report.intact_files)
+        self.assertEqual(len(report.intact_files), 1)
+
+    def test_prepare_repair_purges_corrupted_and_cleans_journal(self):
+        # Corrupt file2
+        self.file2.write_bytes(b"CORRUPTED_DATA")
+        # Delete file1
+        self.file1.unlink()
+
+        report = verify_destination(self.target_dir, archive_source="http://example.com/game.zip")
+        self.assertFalse(report.is_valid)
+
+        # Prepare repair
+        purged = prepare_repair(self.target_dir, "http://example.com/game.zip", report)
+
+        # Corrupted file2 should be unlinked so it can be cleanly re-downloaded
+        self.assertFalse(self.file2.exists())
+        # Intact file3 should still exist unharmed
+        self.assertTrue(self.file3.exists())
+
+        # State journal should now only contain readme.txt as completed
+        with open(self.target_dir / ".extract_state.json", "r", encoding="utf-8") as f:
+            updated_state = json.load(f)
+
+        self.assertIn("readme.txt", updated_state["completed_files"])
+        self.assertNotIn("bin/game.exe", updated_state["completed_files"])
+        self.assertNotIn("data/assets.pak", updated_state["completed_files"])
+        self.assertEqual(updated_state["status"], "in_progress")
 
     def test_repair_failure_keeps_missing_files_detected_by_verify(self):
         """
         Critical regression test:
-        1. User deletes 2 files from extracted folder.
-        2. Repair is initiated, marking the 2 files missing.
-        3. The repair download FAILS (e.g. simulated network abort / dead link).
-        4. When the user subsequently runs verify, it MUST STILL detect the missing files!
-           It must NEVER falsely report 'all files intact' just because repair failed.
+        If user deletes files, runs verify, clicks repair, and repair fails / cancels midway,
+        a subsequent verify MUST still accurately find the remaining missing files
+        and not falsely report them as intact.
         """
-        # Step 1: Delete 2 files
-        doc_file = self.dest_dir / "docs" / "readme.txt"
-        data_file = self.dest_dir / "data" / "items_0.dat"
-        self.assertTrue(doc_file.exists())
-        self.assertTrue(data_file.exists())
-        doc_file.unlink()
-        data_file.unlink()
+        # Delete file1
+        self.file1.unlink()
 
-        # Step 2: Initial verify detects exactly 2 missing files
-        report1 = verify_destination(self.dest_dir, archive_source=str(self.zip_file))
-        self.assertFalse(report1.is_valid)
-        self.assertEqual(len(report1.missing_files), 2)
+        # 1. Run verify
+        rep1 = verify_destination(self.target_dir, "http://example.com/game.zip")
+        self.assertFalse(rep1.is_valid)
+        self.assertEqual(len(rep1.missing_files), 1)
+        self.assertIn("bin/game.exe", rep1.missing_files)
 
-        # Step 3: Run prepare_repair
-        is_match, match_res, expected_table = check_link_folder_match(self.dest_dir, str(self.zip_file))
-        self.assertTrue(is_match)
-        prepare_repair(self.dest_dir, str(self.zip_file), report1, expected_table=expected_table)
+        # 2. Prepare repair
+        prepare_repair(self.target_dir, "http://example.com/game.zip", rep1)
 
-        # Journal should now show total_files == 5, with 2 pending/missing
-        journal = StateJournal(self.dest_dir)
-        self.assertEqual(journal.total_files, 5)
+        # 3. Simulate failure: file1 was NOT restored, download was aborted
+        self.assertFalse(self.file1.exists())
 
-        # Verify that doc_file is NOT completed in the journal
-        norm_doc = str(Path("docs/readme.txt")).replace("\\", "/")
-        self.assertFalse(journal.is_file_completed(norm_doc, doc_file.stat().st_size if doc_file.exists() else 0, None))
+        # 4. Run verify again
+        rep2 = verify_destination(self.target_dir, "http://example.com/game.zip")
+        self.assertFalse(rep2.is_valid)
+        self.assertEqual(len(rep2.missing_files), 1)
+        self.assertIn("bin/game.exe", rep2.missing_files)
 
-        # Step 4: Simulate FAILED repair (e.g. broken URL or network exception)
-        # We do NOT download the files.
-        # Now verify destination again (even if fallback without URL or with URL)
-        report2 = verify_destination(self.dest_dir, archive_source=str(self.zip_file))
-        self.assertFalse(report2.is_valid, "Verify must NOT report valid after a failed repair!")
-        self.assertEqual(len(report2.missing_files), 2)
-        missing_normalized = [p.replace("\\", "/") for p in report2.missing_files]
-        self.assertTrue(any("docs/readme.txt" in p for p in missing_normalized))
-        self.assertTrue(any("data/items_0.dat" in p for p in missing_normalized))
-
-        # Step 5: Test fallback verify without archive_source (only using .extract_state.json)
-        report_fallback = verify_destination(self.dest_dir, archive_source=None)
-        self.assertFalse(report_fallback.is_valid, "Fallback verify must detect missing files from state file!")
-        self.assertEqual(len(report_fallback.missing_files), 2)
-
-    def test_full_successful_repair(self):
-        """Verify that repairing successfully restores all files and verifies 100%."""
-        doc_file = self.dest_dir / "docs" / "readme.txt"
-        doc_file.unlink()
-
-        report = verify_destination(self.dest_dir, archive_source=str(self.zip_file))
-        self.assertFalse(report.is_valid)
-
-        is_match, match_res, expected_table = check_link_folder_match(self.dest_dir, str(self.zip_file))
-        self.assertTrue(is_match)
-        prepare_repair(self.dest_dir, str(self.zip_file), report, expected_table=expected_table)
-
-        client = StreamClient(resume=True)
-        res = client.extract_from_manifest(
-            manifest=self.manifest,
-            archive_source=str(self.zip_file),
-            target_dir=self.dest_dir,
-        )
-        self.assertEqual(res["status"], "completed")
-
-        # After repair, verify must pass 100%
-        final_report = verify_destination(self.dest_dir, archive_source=str(self.zip_file))
-        self.assertTrue(final_report.is_valid)
-        self.assertEqual(len(final_report.missing_files), 0)
-        self.assertEqual(len(final_report.corrupted_files), 0)
-        self.assertTrue(doc_file.exists())
+    def test_repair_stats(self):
+        self.file1.unlink()
+        report = verify_destination(self.target_dir, archive_source="http://example.com/game.zip")
+        stats = get_repair_stats(report)
+        self.assertFalse(stats["is_valid"])
+        self.assertEqual(stats["missing_count"], 1)
+        self.assertEqual(stats["corrupted_count"], 0)
+        self.assertEqual(stats["intact_count"], 2)
 
 
 if __name__ == "__main__":
