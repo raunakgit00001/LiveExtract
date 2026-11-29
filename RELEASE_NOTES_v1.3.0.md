@@ -43,7 +43,7 @@
 
 | Asset | Size | SHA-256 Checksum |
 | :--- | :--- | :--- |
-| `LiveExtract-Portable-Windows-x64.zip` | 12.35 MB | `60641F6AB3430E310D11B74410185E8C3F7CA70B16F6A3ACA86E93088A37783A` |
+| `LiveExtract-Portable-Windows-x64.zip` | 12.35 MB | `BECEC63E52A0D5CC6E323BCF4A8C89A08E8FBAF125144ADA49B9B55939D4105D` |
 
 Verify integrity on Windows PowerShell:
 ```powershell

@@ -22,6 +22,7 @@ class VerificationReport:
     corrupted_files: List[Tuple[str, str]] = field(default_factory=list)  # (path, reason)
     total_verified_bytes: int = 0
     elapsed_seconds: float = 0.0
+    path_prefix: str = ""
 
     @property
     def is_valid(self) -> bool:
@@ -263,7 +264,21 @@ def verify_destination(
     t0 = time.time()
     target_path = Path(target_dir).resolve()
     if expected_table is None:
-        expected_table = get_expected_file_table(target_path, archive_source)
+        # If target directory already contains a valid local transaction journal,
+        # prioritize it over remote network links to avoid network latency/expiration.
+        state_file = target_path / ".extract_state.json"
+        if state_file.exists() and not (archive_source and Path(archive_source).exists()):
+            try:
+                with open(state_file, "r", encoding="utf-8") as f:
+                    s_data = json.load(f)
+                    files = s_data.get("files", {})
+                    if files:
+                        expected_table = {k.replace("\\", "/"): v for k, v in files.items()}
+            except Exception:
+                pass
+
+        if expected_table is None:
+            expected_table = get_expected_file_table(target_path, archive_source)
 
     if not expected_table:
         return VerificationReport(
@@ -274,21 +289,20 @@ def verify_destination(
 
     # Auto-detect path alignment if not provided (e.g. archive root folder stripped on disk)
     if not path_prefix and expected_table:
-        first_parts = set()
+        dir_counts: Dict[str, int] = {}
         for p in expected_table:
             parts = p.split("/", 1)
-            if len(parts) > 1:
-                first_parts.add(parts[0])
-            else:
-                first_parts = set()
-                break
-        if len(first_parts) == 1:
-            cand_pfx = list(first_parts)[0] + "/"
-            sample_keys = [k for k in expected_table.keys()][:10]
-            matched_raw = sum(1 for k in sample_keys if (target_path / Path(k)).exists())
-            matched_stripped = sum(1 for k in sample_keys if (target_path / Path(k[len(cand_pfx):])).exists())
-            if matched_stripped > matched_raw:
-                path_prefix = cand_pfx
+            if len(parts) > 1 and parts[0]:
+                dir_counts[parts[0]] = dir_counts.get(parts[0], 0) + 1
+        if dir_counts:
+            most_common_dir, count = max(dir_counts.items(), key=lambda x: x[1])
+            if count >= len(expected_table) * 0.5:
+                cand_pfx = most_common_dir + "/"
+                sample_keys = [k for k in expected_table.keys() if k.startswith(cand_pfx)][:10]
+                matched_raw = sum(1 for k in sample_keys if (target_path / Path(k)).exists())
+                matched_stripped = sum(1 for k in sample_keys if (target_path / Path(k[len(cand_pfx):])).exists())
+                if matched_stripped > matched_raw:
+                    path_prefix = cand_pfx
 
     def _to_local_path(rel_p: str) -> Path:
         if path_prefix and rel_p.startswith(path_prefix):
@@ -397,4 +411,5 @@ def verify_destination(
         corrupted_files=corrupted,
         total_verified_bytes=final_scanned,
         elapsed_seconds=elapsed,
+        path_prefix=path_prefix,
     )

@@ -104,21 +104,19 @@ def check_link_folder_match(
 
     # 4. Check for common root prefix in archive (e.g. 'GameFolder/bin/...' vs 'bin/...')
     detected_prefix = ""
-    first_parts = set()
+    dir_counts: Dict[str, int] = {}
     for p in expected_table:
         parts = p.split("/", 1)
-        if len(parts) > 1:
-            first_parts.add(parts[0])
-        else:
-            first_parts = set()
-            break
-    if len(first_parts) == 1:
-        cand_pfx = list(first_parts)[0] + "/"
-        # Test if local files match better without this prefix
-        direct_matches = sum(1 for p in local_files if p in expected_table)
-        prefix_matches = sum(1 for p in local_files if f"{cand_pfx}{p}" in expected_table)
-        if prefix_matches > direct_matches:
-            detected_prefix = cand_pfx
+        if len(parts) > 1 and parts[0]:
+            dir_counts[parts[0]] = dir_counts.get(parts[0], 0) + 1
+    if dir_counts:
+        most_common_dir, count = max(dir_counts.items(), key=lambda x: x[1])
+        if count >= len(expected_table) * 0.5:
+            cand_pfx = most_common_dir + "/"
+            direct_matches = sum(1 for p in local_files if p in expected_table)
+            prefix_matches = sum(1 for p in local_files if f"{cand_pfx}{p}" in expected_table)
+            if prefix_matches > direct_matches:
+                detected_prefix = cand_pfx
 
     # 5. Check name and size overlap
     matched_names = 0
